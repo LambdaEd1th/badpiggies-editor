@@ -461,13 +461,12 @@ async function saveKinds(browser) {
     await (await chooser).setFiles({ name, mimeType: "application/octet-stream", buffer });
     await by("tab", "Table").waitFor();
   }
-  async function exportAndReopen(name) {
+  async function exportSave(name) {
     const download = page.waitForEvent("download");
     await page.getByTestId("export-save").click();
     const file = await download;
     assert.equal(file.suggestedFilename(), name);
-    const bytes = await fs.readFile(await file.path());
-    await open(name, bytes);
+    return fs.readFile(await file.path());
   }
   try {
     await open("Box.xml", Buffer.from([
@@ -480,15 +479,37 @@ async function saveKinds(browser) {
     await flipped.click();
     await by("tab", "Preview").click();
     await captureLevel(page.locator("#contraption-preview-canvas.renderer-ready"), "contraption.png");
-    await exportAndReopen("Box.contraption");
+    const buffer = await exportSave("Box.contraption");
+    await openLevelFixture(page);
+    const canvas = page.locator("#editor-canvas.renderer-ready");
+    await canvas.waitFor();
+    await by("button", "File").click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("menuitem", { name: /^Open Save File/ }).click();
+    await (await chooser).setFiles({ name: "Box.contraption", mimeType: "application/octet-stream", buffer });
+    await by("tab", "Table").waitFor();
+    const surfaces = page.locator("#editor-canvas, #contraption-preview-canvas");
+    assert.equal(await surfaces.count(), 0, "A recycled save header must not retain the level canvas");
     assert.ok(await flipped.isChecked());
+    await by("tab", "Preview").click();
+    await page.locator("#contraption-preview-canvas.renderer-ready").waitFor();
+    assert.equal(await surfaces.count(), 1);
+    await by("tab", "Table").click();
+    await flipped.waitFor();
+    assert.equal(await surfaces.count(), 0, "Leaving preview must release its canvas");
+    await by("tab", "Level_05_data.bytes").click();
+    await canvas.waitFor();
+    assert.equal(await surfaces.count(), 1, "Returning to the level should mount only one canvas");
+    await by("tab", "Box.contraption").click();
+    await flipped.waitFor();
+    assert.equal(await surfaces.count(), 0);
     await open("Example.xml", Buffer.from(
       '<Achievements><Achievement id="example" progress="1" completed="false" synced="true" /></Achievements>'
     ));
     const completed = by("checkbox", "Completed");
     assert.ok(!(await completed.isChecked()));
     await completed.click();
-    await exportAndReopen("Achievements.xml");
+    await open("Achievements.xml", await exportSave("Achievements.xml"));
     assert.ok(await completed.isChecked());
     assert.ok(await by("checkbox", "Synced").isChecked());
     assert.deepEqual(errors, []);

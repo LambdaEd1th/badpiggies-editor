@@ -28,8 +28,9 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
     window.bpEditorCanvas?.destroy();
     window.bpContraptionPreview?.destroy();
 
-    let destroyed = false;
-    const send = (message) => { if (!destroyed) dispatch(message); };
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    const send = (message) => { if (!signal.aborted) dispatch(message); };
 
     let backend = null;
     let pendingScene = null;
@@ -173,7 +174,8 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
                 }
             },
             destroy() {
-                destroyed = true;
+                if (signal.aborted) return;
+                lifetime.abort();
                 window.removeEventListener("beforeunload", onBeforeUnload);
                 if (animationFrame) cancelAnimationFrame(animationFrame);
                 animationFrame = 0;
@@ -184,6 +186,9 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
                 removeShortcutListener = null;
                 resizeObserver?.disconnect();
                 resizeObserver = null;
+                // NSH can reuse the host for a save header. Remove the live canvas,
+                // which may have been replaced during fallback from the worker.
+                currentCanvas.remove();
                 if (backend?.kind === "worker") {
                     backend.worker.postMessage({ type: "destroy" });
                     backend.worker.terminate();
@@ -309,11 +314,17 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
                 cleanup();
                 reject(new Error(event.message || "Render Worker failed"));
             };
+            const onAbort = () => {
+                cleanup();
+                reject(signal.reason);
+            };
             const cleanup = () => {
                 clearTimeout(timeout);
+                signal.removeEventListener("abort", onAbort);
                 worker.removeEventListener("message", onMessage);
                 worker.removeEventListener("error", onError);
             };
+            signal.addEventListener("abort", onAbort);
             worker.addEventListener("message", onMessage);
             worker.addEventListener("error", onError);
         });
@@ -360,7 +371,7 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
             const probePromise = waitForWorkerMessage(worker, "probe", 5000);
             worker.postMessage({ type: "probe" });
             const probe = await probePromise;
-            if (!probe.supported) {
+            if (signal.aborted || !probe.supported) {
                 worker.terminate();
                 return false;
             }
@@ -377,6 +388,10 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
                 ...size,
             }, [offscreen]);
             const ready = await readyPromise;
+            if (signal.aborted) {
+                worker.terminate();
+                return false;
+            }
             backend = { kind: "worker", worker };
             canvas.dataset.rendererBackend = "worker";
             canvas.dataset.rendererWarm = "warming";
@@ -390,6 +405,7 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
             return true;
         } catch (error) {
             worker.terminate();
+            if (signal.aborted) return false;
             if (transferred) {
                 const replacement = canvas.cloneNode(false);
                 canvas.replaceWith(replacement);
@@ -404,8 +420,13 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
     async function startMainRenderer(canvas) {
         canvas.dataset.rendererStage = "loading-wasm";
         const renderer = await assets.load();
+        if (signal.aborted) return;
         const handle = new renderer.RendererHandle();
         await handle.start(canvas, assets.root);
+        if (signal.aborted) {
+            handle.destroy();
+            return;
+        }
         backend = { kind: "main", handle, canvas };
         canvas.dataset.rendererBackend = "main";
         canvas.dataset.rendererRuntime = "single";
@@ -417,6 +438,7 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
         requestMainFrame();
         canvas.dataset.rendererWarm = "warming";
         window.setTimeout(() => {
+            if (signal.aborted) return;
             try {
                 handle.warm_up();
                 canvas.dataset.rendererWarm = "ready";
@@ -482,12 +504,12 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
             const workerStarted = rendererMode === "main"
                 ? false
                 : await startWorkerRenderer(canvas);
-            if (destroyed) { runtime.destroy(); return; }
+            if (signal.aborted) return;
             if (!workerStarted) {
                 currentCanvas = runtime.canvas;
                 currentCanvas.dataset.rendererStage = "loading-main-thread";
                 await startMainRenderer(currentCanvas);
-                if (destroyed) { runtime.destroy(); return; }
+                if (signal.aborted) return;
             }
             removeInputListeners = installInput(currentCanvas);
             if (ownShortcuts) removeShortcutListener = installShortcuts();
@@ -498,6 +520,7 @@ function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
             if (pendingScene) deliverScene(pendingScene, true);
             if (pendingView) post({ type: "view", view: pendingView });
         } catch (error) {
+            if (signal.aborted) return;
             currentCanvas.classList.remove("renderer-loading");
             currentCanvas.classList.add("renderer-error");
             currentCanvas.dataset.rendererStage = "error";

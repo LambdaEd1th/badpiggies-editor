@@ -12,10 +12,13 @@ operations off the browser's main thread.
   development files, Clang and pkg-config. Desktop packages also need WebKitGTK 6.
 - **Packaging:** Put [Native Shell 0.11.1](https://github.com/longbridge/nsh/releases/tag/v0.11.1)
   on `PATH` or set `NSH_CLI` to its executable. Use Git Bash on Windows.
-- **Web:** In addition to the SDK, install Clang and `wasm-pack`. Python 3 serves
-  the local site. The scripts use Rust's LLVM tools if `llvm-ar` is not on `PATH`.
+- **Web:** Install Clang, `wasm-pack` and the `wasm-bindgen` CLI matching [Cargo.lock](Cargo.lock).
+  Python 3 serves the local site. The scripts use Rust's LLVM tools if `llvm-ar`
+  is not on `PATH`.
 
 ```bash
+bindgen="$(cargo pkgid --locked wasm-bindgen)"
+cargo install wasm-bindgen-cli --version "${bindgen##*@}" --locked
 cargo install wasm-pack --version 0.15.2 --locked
 ./scripts/serve-web.sh
 ```

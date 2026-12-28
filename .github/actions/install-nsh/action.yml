@@ -1,8 +1,8 @@
 name: Install Native Shell
-description: Install the pinned Native Shell SDK for the runner's OS and CPU
+description: Install the pinned Native Shell SDK and the build tools for the target
 inputs:
   desktop:
-    description: Install the additional Linux libraries for a desktop release
+    description: Install desktop dependencies instead of Web build tools
     default: 'false'
 runs:
   using: composite
@@ -20,6 +20,15 @@ runs:
         fi
         sudo apt-get update -y
         sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+    - name: Install Native Shell Web build tools
+      if: inputs.desktop != 'true'
+      shell: bash
+      run: |
+        # NSH needs a matching CLI on PATH, outside wasm-pack's private cache.
+        bindgen="$(cargo pkgid --locked wasm-bindgen)"
+        cargo install wasm-bindgen-cli --version "${bindgen##*@}" --locked
+        cargo install wasm-pack --version 0.15.2 --locked
 
     - name: Install and verify Native Shell SDK
       shell: bash

@@ -80,10 +80,6 @@ jobs:
           key: wasm-release-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'app/assets/data/Bad-Piggies-2.3.6-Unity-Windows.unitypackage') }}
           restore-keys: wasm-release-${{ runner.os }}-cargo-
 
-      - name: Install Web build tools
-        run: |
-          cargo install wasm-pack --version 0.15.2 --locked
-
       - uses: ./.github/actions/install-nsh
 
       - name: Build WASM site

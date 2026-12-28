@@ -1229,6 +1229,7 @@ impl Ui {
 pub enum CursorIcon {
     #[default]
     Default,
+    Crosshair,
     Grab,
     Grabbing,
     ResizeHorizontal,
@@ -1241,6 +1242,7 @@ impl CursorIcon {
     pub const fn css(self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::Crosshair => "crosshair",
             Self::Grab => "grab",
             Self::Grabbing => "grabbing",
             Self::ResizeHorizontal => "ew-resize",

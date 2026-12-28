@@ -160,6 +160,8 @@ impl LevelRenderer {
             || (cursor_mode == CursorMode::Select && self.hovered_terrain_node.is_some())
         {
             CursorIcon::Grab
+        } else if cursor_mode == CursorMode::DrawTerrain {
+            CursorIcon::Crosshair
         } else {
             CursorIcon::Default
         };

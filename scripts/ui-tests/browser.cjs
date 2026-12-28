@@ -510,6 +510,17 @@ async function viewportDrag(browser) {
     await page.keyboard.press((process.platform === "darwin" ? "Meta" : "Control") + "+z");
     await expectPosition(0, 0);
 
+    await by("button", "Draw Terrain (P)").click();
+    await page.mouse.move(x, y);
+    await expectCursor("crosshair");
+    await page.mouse.down({ button: "middle" });
+    await expectCursor("grabbing");
+    await page.mouse.up({ button: "middle" });
+    await expectCursor("crosshair");
+    await by("button", "Select (V)").click();
+    await page.mouse.move(x, y);
+    await expectCursor("default");
+
     let distance = 0;
     for (const gesture of ["Space", "right", "left", "middle"]) {
       if (gesture === "left") await by("button", "Pan (H)").click();

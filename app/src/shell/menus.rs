@@ -534,16 +534,12 @@ pub(super) fn more(state: Model, p: Palette, t: &'static I18n, mobile: bool) -> 
                     .text_color(rgb(p.accent))
             })
             .item_class("focus:bg-accent")
-            .item_style(|s| {
-                s.rounded(px(14.))
-                    .px(px(12.))
-                    .min_h(px(46.))
-                    .justify_center()
-            })
+            .item_style(|s| s.rounded(px(14.)).px(px(12.)))
             .render_item(move |item: &nsh_base::CommandEntry| {
                 let cmd = icons[item.id.as_str()];
                 let mut row = view()
                     .w_full()
+                    .min_h(px(46.))
                     .flex_row()
                     .gap(px(12.))
                     .items_center()

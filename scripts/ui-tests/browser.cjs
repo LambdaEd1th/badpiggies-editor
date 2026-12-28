@@ -135,6 +135,23 @@ async function applicationLogs(browser) {
   }
 }
 
+async function openCommands(page) {
+  await page.getByTestId("open-commands").click();
+  const row = page.getByTestId("command-palette").getByRole("option").first();
+  await row.hover();
+  const { height, offsets } = await row.evaluate(option => {
+    const { top, height } = option.getBoundingClientRect();
+    const offsets = [...option.querySelectorAll("img, span")].map(part => {
+      const rect = part.getBoundingClientRect();
+      return rect.top + rect.height / 2 - (top + height / 2);
+    });
+    return { height, offsets };
+  });
+  assert.ok(height >= 44, "Commands must keep a full-size click target");
+  assert.ok(offsets.length >= 2 && offsets.every(dy => Math.abs(dy) <= 1),
+    "Command contents must be centered in their highlight, offsets: " + offsets);
+}
+
 async function smoke(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "en-US", colorScheme: "dark" });
   const errors = [];
@@ -148,6 +165,9 @@ async function smoke(browser) {
   }
   try {
     await page.goto(shell);
+    await openCommands(page);
+    await page.keyboard.press("Escape");
+    await page.getByTestId("command-palette").waitFor({ state: "detached" });
     await button(/^(New Level|新建关卡)$/).click();
     const viewport = page.locator("#editor-canvas.renderer-ready");
     await viewport.waitFor();
@@ -643,7 +663,7 @@ async function mobileControls(browser) {
     }
     await button(/^(Object List|对象列表)$/).click();
     await button(/^(Close object list|关闭对象列表)$/).click();
-    await page.getByTestId("open-commands").click();
+    await openCommands(page);
     const search = page.getByPlaceholder("Search commands");
     await search.waitFor();
     await page.screenshot({ path: path.join(output, "mobile-commands.png") });

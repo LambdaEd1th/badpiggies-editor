@@ -7,10 +7,10 @@
 //! - race variants use `cr_{scene}_{track}` for `track in 0..=20`
 
 use crate::data::assets;
-use serde_yaml::{Mapping, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use yaml_serde::{Mapping, Value};
 
 const LEVELS_PREFAB_DIR: &str = "Assets/Prefab/";
 const LEVELS_PREFAB_SUFFIX: &str = "Levels.prefab";
@@ -131,7 +131,7 @@ fn parse_levels_prefab(text: &str) -> Vec<LevelEntry> {
         }
 
         let body = lines.collect::<Vec<_>>().join("\n");
-        let Ok(value) = serde_yaml::from_str::<Value>(&body) else {
+        let Ok(value) = yaml_serde::from_str::<Value>(&body) else {
             continue;
         };
         let Some(("MonoBehaviour", fields)) = doc_root_mapping(&value) else {

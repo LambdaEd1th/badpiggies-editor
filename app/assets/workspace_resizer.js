@@ -3,8 +3,8 @@
 
     const DESKTOP_QUERY = "(min-width: 901px)";
     const STORAGE_KEYS = {
-        left: "badpiggies-editor-left-panel-width",
-        right: "badpiggies-editor-right-panel-width",
+        left: "badpiggies-dioxus-reference.leftWidth",
+        right: "badpiggies-dioxus-reference.rightWidth",
     };
     const PROPERTIES = {
         left: "--rton-left-panel-width",

@@ -68,7 +68,7 @@ impl LevelRenderer {
         let indices = &mesh.indices;
         // Apply drag offset so hit test matches the drawn position
         let (ox, oy) = self.terrain_drag_offset(index);
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
                 continue;

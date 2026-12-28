@@ -1,17 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use unity_asset::{UnityValue, load_bundle_from_memory};
-use unity_asset_binary::asset::class_ids;
-use unity_asset_binary::asset::header::SerializedFileHeader;
-use unity_asset_binary::asset::parse_serialized_file;
-use unity_asset_binary::asset::types::{
-    FileIdentifier, LocalSerializedObjectIdentifier, SerializedType,
-};
-use unity_asset_binary::bundle::AssetBundle;
-use unity_asset_binary::reader::{BinaryReader, ByteOrder};
-use unity_asset_binary::typetree::{TypeTree, serialize_object_with_typetree};
+use unity_asset_binary::typetree::{TreeBlob, common_strings::CommonStrings};
+use unity_asset_binary::{AssetBundle, BinaryReader, Endian, SerializedFile, UnityAssetError};
+use unity_asset_core::class_ids::ids::TEXT_ASSET;
 
 use crate::diagnostics::error::{AppError, AppResult};
 use crate::domain::parser::parse_level;
@@ -19,8 +12,6 @@ use crate::io::unityfs::UnityFsBundle;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
-
-const ASSET_BUNDLE_CLASS_ID: i32 = 142;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unity3dTextAssetEntry {
@@ -38,17 +29,11 @@ pub struct ExtractedUnityTextAsset {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ObjectTableFieldOffsets {
-    byte_start_offset: usize,
-    byte_size_offset: usize,
-}
-
 #[derive(Debug, Clone)]
-struct RawTextAssetData {
+struct RawTextAssetData<'a> {
     name: String,
-    script: Vec<u8>,
-    trailing_bytes: Vec<u8>,
+    script: &'a [u8],
+    trailing_bytes: &'a [u8],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,81 +41,59 @@ struct RawTextAssetData {
 pub fn list_text_assets(bundle_path: impl AsRef<Path>) -> AppResult<Vec<Unity3dTextAssetEntry>> {
     let bundle_path = bundle_path.as_ref();
     let bundle_bytes = fs::read(bundle_path)?;
-    list_text_assets_from_bytes(&bundle_path.display().to_string(), &bundle_bytes)
+    list_text_assets_from_bytes(&bundle_path.display().to_string(), bundle_bytes)
 }
 
 pub fn list_text_assets_from_bytes(
     bundle_name: &str,
-    bundle_bytes: &[u8],
+    bundle_bytes: Vec<u8>,
 ) -> AppResult<Vec<Unity3dTextAssetEntry>> {
-    let bundle = load_bundle_from_memory(bundle_bytes.to_vec())
-        .map_err(|err| invalid_data(format!("Failed to parse unity3d bundle: {err}")))?;
-
-    let scan_asset =
-        |(asset_index, file): (usize, &unity_asset_binary::asset::SerializedFile)|
-         -> AppResult<Vec<Unity3dTextAssetEntry>> {
-        let mut entries = Vec::new();
-        for object in file.object_handles() {
-            if object.class_id() != ASSET_BUNDLE_CLASS_ID {
-                continue;
-            }
-
-            let Ok(raw_entries) = file.assetbundle_container_raw(object.info()) else {
+    let bundle = AssetBundle::from_bytes(bundle_bytes)
+        .map_err(|err| invalid_data(format!("Failed to parse {bundle_name}: {err}")))?;
+    // Keep directory indices, including gaps for streamed resource nodes.
+    let indices = (0..bundle.nodes().len())
+        .filter(|&i| bundle.node_is_serialized_file(i))
+        .collect();
+    let files = crate::parallel::try_map(indices, |index| {
+        bundle
+            .serialized_file(index)
+            .map(|file| (index, file))
+            .map_err(|err| {
+                invalid_data(format!("Failed to read {bundle_name} file {index}: {err}"))
+            })
+    })?;
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    for (index, file) in &files {
+        let Some(container) = file.container().map_err(|err| {
+            invalid_data(format!("Failed to read {bundle_name} container: {err}"))
+        })?
+        else {
+            continue;
+        };
+        for item in container.entries {
+            let path_id = item.asset.path_id.0;
+            let Some((asset_index, target_file)) =
+                resolve_bundle_asset(&bundle, &files, *index, file, item.asset.file_id, path_id)
+            else {
                 continue;
             };
-
-            for (asset_path, file_id, path_id) in raw_entries {
-                if path_id == 0 {
-                    continue;
-                }
-                let Some(target_asset_index) =
-                    resolve_bundle_asset_index(&bundle, asset_index, file, file_id, path_id)
-                else {
-                    continue;
-                };
-                let Some(target_object) =
-                    bundle.assets[target_asset_index].find_object_handle(path_id)
-                else {
-                    continue;
-                };
-                if target_object.class_id() != class_ids::TEXT_ASSET {
-                    continue;
-                }
-
-                let bundle_asset_name = bundle
-                    .asset_names
-                    .get(target_asset_index)
-                    .cloned()
-                    .ok_or_else(|| {
-                        invalid_data(format!(
-                            "Bundle asset index {} out of range for {}",
-                            target_asset_index, bundle_name
-                        ))
-                    })?;
-
-                entries.push(Unity3dTextAssetEntry {
-                    display_name: display_name_from_asset_path(&asset_path),
-                    asset_path,
-                    asset_index: target_asset_index,
-                    path_id,
-                    bundle_asset_name,
-                });
+            if !target_file
+                .object(path_id)
+                .is_some_and(|o| o.info().class_id.0 == TEXT_ASSET)
+                || !seen.insert((item.path.clone(), asset_index, path_id))
+            {
+                continue;
             }
+            entries.push(Unity3dTextAssetEntry {
+                display_name: display_name_from_asset_path(&item.path),
+                asset_path: item.path,
+                asset_index,
+                path_id,
+                bundle_asset_name: bundle.nodes()[asset_index].name.clone(),
+            });
         }
-        Ok(entries)
-        };
-
-    let indexed_assets = bundle.assets.iter().enumerate().collect();
-    let groups: AppResult<Vec<Vec<Unity3dTextAssetEntry>>> =
-        crate::parallel::try_map(indexed_assets, scan_asset);
-
-    let mut seen = BTreeSet::new();
-    let mut entries = groups?
-        .into_iter()
-        .flatten()
-        .filter(|entry| seen.insert((entry.asset_path.clone(), entry.asset_index, entry.path_id)))
-        .collect::<Vec<_>>();
-
+    }
     entries.sort_by_cached_key(|entry| entry.display_name.to_ascii_lowercase());
     Ok(entries)
 }
@@ -151,25 +114,46 @@ pub fn read_text_asset_from_bytes(
     bundle_bytes: &[u8],
     entry: &Unity3dTextAssetEntry,
 ) -> AppResult<Vec<u8>> {
-    let bundle = load_bundle_from_memory(bundle_bytes.to_vec())
-        .map_err(|err| invalid_data(format!("Failed to parse unity3d bundle: {err}")))?;
-    let file = bundle.assets.get(entry.asset_index).ok_or_else(|| {
-        invalid_data(format!(
-            "Bundle asset index {} out of range for {}",
-            entry.asset_index, bundle_name
-        ))
-    })?;
-    let object = file
-        .find_object_handle(entry.path_id)
-        .ok_or_else(|| {
-            invalid_data(format!(
-                "TextAsset {} was not found in {}",
-                entry.asset_path, bundle_name
-            ))
-        })?
-        .read()
-        .map_err(|err| invalid_data(format!("Failed to parse TextAsset object: {err}")))?;
-    read_text_asset_bytes(&object)
+    read_text_assets_from_bytes(
+        bundle_name,
+        bundle_bytes.to_vec(),
+        std::slice::from_ref(entry),
+    )?
+    .pop()
+    .map(|asset| asset.bytes)
+    .ok_or_else(|| invalid_data("Missing TextAsset"))
+}
+
+pub fn read_text_assets_from_bytes(
+    bundle_name: &str,
+    bundle_bytes: Vec<u8>,
+    entries: &[Unity3dTextAssetEntry],
+) -> AppResult<Vec<ExtractedUnityTextAsset>> {
+    let bundle = AssetBundle::from_bytes(bundle_bytes)
+        .map_err(|err| invalid_data(format!("Failed to parse {bundle_name}: {err}")))?;
+    // Several selected levels can share one serialized file. Parse each node once
+    // without changing the order of the requested documents.
+    let mut files = BTreeMap::new();
+    entries
+        .iter()
+        .map(|entry| {
+            let file = match files.entry(entry.asset_index) {
+                Entry::Occupied(file) => file.into_mut(),
+                Entry::Vacant(slot) => {
+                    slot.insert(bundle.serialized_file(entry.asset_index).map_err(|err| {
+                        invalid_data(format!(
+                            "Failed to read {} in {bundle_name}: {err}",
+                            entry.bundle_asset_name
+                        ))
+                    })?)
+                }
+            };
+            Ok(ExtractedUnityTextAsset {
+                display_name: entry.display_name.clone(),
+                bytes: text_asset(file, entry.path_id)?.script.to_vec(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -203,54 +187,33 @@ pub fn replace_text_asset_in_bundle_bytes(
     bundle.to_bytes()
 }
 
-fn resolve_bundle_asset_index(
+fn resolve_bundle_asset<'a>(
     bundle: &AssetBundle,
-    source_asset_index: usize,
-    source_file: &unity_asset_binary::asset::SerializedFile,
+    files: &'a [(usize, SerializedFile)],
+    source_index: usize,
+    source: &'a SerializedFile,
     file_id: i32,
     path_id: i64,
-) -> Option<usize> {
-    if file_id == 0
-        && bundle.assets[source_asset_index]
-            .find_object_handle(path_id)
-            .is_some()
-    {
-        return Some(source_asset_index);
+) -> Option<(usize, &'a SerializedFile)> {
+    if file_id == 0 && source.object(path_id).is_some() {
+        return Some((source_index, source));
     }
-
-    if file_id > 0 {
-        let external_index = usize::try_from(file_id - 1).ok()?;
-        if let Some(external) = source_file.externals.get(external_index) {
-            let external_name = display_name_from_asset_path(&external.path);
-            for (asset_index, asset_name) in bundle.asset_names.iter().enumerate() {
-                if !asset_name.eq_ignore_ascii_case(&external.path)
-                    && !display_name_from_asset_path(asset_name)
-                        .eq_ignore_ascii_case(&external_name)
-                {
-                    continue;
-                }
-                if bundle.assets[asset_index]
-                    .find_object_handle(path_id)
-                    .is_some()
-                {
-                    return Some(asset_index);
-                }
+    let mut matches = files.iter().filter(|(_, f)| f.object(path_id).is_some());
+    if file_id > 0
+        && let Some(external) = source.externals().get((file_id - 1) as usize)
+    {
+        let name = display_name_from_asset_path(&external.path);
+        for (i, file) in matches.clone() {
+            let node = &bundle.nodes()[*i].name;
+            if node.eq_ignore_ascii_case(&external.path)
+                || display_name_from_asset_path(node).eq_ignore_ascii_case(&name)
+            {
+                return Some((*i, file));
             }
         }
     }
-
-    let mut matching_assets = bundle
-        .assets
-        .iter()
-        .enumerate()
-        .filter(|(_, asset)| asset.find_object_handle(path_id).is_some())
-        .map(|(asset_index, _)| asset_index);
-    let first_match = matching_assets.next()?;
-    if matching_assets.next().is_none() {
-        return Some(first_match);
-    }
-
-    None
+    let (index, file) = matches.next()?;
+    matches.next().is_none().then_some((*index, file))
 }
 
 fn display_name_from_asset_path(asset_path: &str) -> String {
@@ -265,31 +228,26 @@ pub fn list_level_text_assets_from_serialized_file_bytes(
     asset_name: &str,
     asset_bytes: Vec<u8>,
 ) -> AppResult<Vec<Unity3dTextAssetEntry>> {
-    let file = parse_serialized_file(asset_bytes)
-        .map_err(|err| invalid_data(format!("Failed to parse Unity assets file: {err}")))?;
+    let file = SerializedFile::from_bytes(asset_bytes).map_err(|err| {
+        invalid_data(format!(
+            "Failed to parse Unity assets file {asset_name}: {err}"
+        ))
+    })?;
     let candidates = file
-        .objects
+        .objects()
         .iter()
-        .filter(|object| object.type_id == class_ids::TEXT_ASSET)
+        .filter(|object| object.class_id.0 == TEXT_ASSET)
         .collect::<Vec<_>>();
     let entries = crate::parallel::try_map(candidates, |object_info| -> AppResult<_> {
-        let object = file
-            .find_object_handle(object_info.path_id)
-            .ok_or_else(|| invalid_data(format!("Missing TextAsset {}", object_info.path_id)))?;
-        let raw = parse_raw_text_asset_data(
-            object
-                .raw_data()
-                .map_err(|err| invalid_data(format!("Failed to read TextAsset bytes: {err}")))?,
-            file.header.byte_order(),
-        )?;
-        if !is_level_text_asset_name(&raw.name) || parse_level(raw.script).is_err() {
+        let raw = text_asset(&file, object_info.path_id.0)?;
+        if !is_level_text_asset_name(&raw.name) || parse_level(raw.script.to_vec()).is_err() {
             return Ok(None);
         }
         Ok(Some(Unity3dTextAssetEntry {
             asset_path: format!("{asset_name}/{}", raw.name),
             display_name: raw.name,
             asset_index: 0,
-            path_id: object_info.path_id,
+            path_id: object_info.path_id.0,
             bundle_asset_name: asset_name.to_string(),
         }))
     })?;
@@ -304,30 +262,15 @@ pub fn read_level_text_assets_from_serialized_file_bytes(
     asset_bytes: Vec<u8>,
     entries: &[Unity3dTextAssetEntry],
 ) -> AppResult<Vec<ExtractedUnityTextAsset>> {
-    let file = parse_serialized_file(asset_bytes)
-        .map_err(|err| invalid_data(format!("Failed to parse Unity assets file: {err}")))?;
+    let file = SerializedFile::from_bytes(asset_bytes).map_err(|err| {
+        invalid_data(format!(
+            "Failed to parse Unity assets file {asset_name}: {err}"
+        ))
+    })?;
     entries
         .iter()
         .map(|entry| {
-            let object = file.find_object_handle(entry.path_id).ok_or_else(|| {
-                invalid_data(format!(
-                    "TextAsset {} was not found in {asset_name}",
-                    entry.asset_path
-                ))
-            })?;
-            if object.class_id() != class_ids::TEXT_ASSET {
-                return Err(invalid_data(format!(
-                    "Object {} is not a TextAsset (class_id={})",
-                    entry.path_id,
-                    object.class_id()
-                )));
-            }
-            let raw = parse_raw_text_asset_data(
-                object.raw_data().map_err(|err| {
-                    invalid_data(format!("Failed to read TextAsset bytes: {err}"))
-                })?,
-                file.header.byte_order(),
-            )?;
+            let raw = text_asset(&file, entry.path_id)?;
             if !is_level_text_asset_name(&raw.name) {
                 return Err(invalid_data(format!(
                     "TextAsset {} is not a Bad Piggies level",
@@ -336,7 +279,7 @@ pub fn read_level_text_assets_from_serialized_file_bytes(
             }
             Ok(ExtractedUnityTextAsset {
                 display_name: raw.name,
-                bytes: raw.script,
+                bytes: raw.script.to_vec(),
             })
         })
         .collect()
@@ -360,572 +303,191 @@ fn replace_text_asset_in_serialized_file(
     path_id: i64,
     replacement_bytes: &[u8],
 ) -> AppResult<Vec<u8>> {
-    let file = parse_serialized_file(serialized_file_bytes.to_vec())
+    let file = SerializedFile::from_bytes(serialized_file_bytes.to_vec())
         .map_err(|err| invalid_data(format!("Failed to parse serialized asset file: {err}")))?;
-    let object_info = file.find_object(path_id).ok_or_else(|| {
-        invalid_data(format!(
-            "Serialized asset file does not contain path_id {path_id}"
-        ))
-    })?;
-    let mut object = file
-        .find_object_handle(path_id)
-        .ok_or_else(|| invalid_data(format!("Missing object handle for path_id {path_id}")))?
-        .read()
-        .map_err(|err| invalid_data(format!("Failed to parse TextAsset object: {err}")))?;
-    if object.class_id() != class_ids::TEXT_ASSET {
-        return Err(invalid_data(format!(
-            "Object {} is not a TextAsset (class_id={})",
-            path_id,
-            object.class_id()
-        )));
-    }
-
-    let new_object_bytes = if object.get("m_Script").is_some() {
-        object.set(
-            "m_Script".to_owned(),
-            bytes_to_unity_array_value(replacement_bytes),
-        );
-        let type_tree = type_tree_for_object(&file, object_info).ok_or_else(|| {
-            invalid_data(format!("Missing TypeTree for TextAsset path_id {path_id}"))
-        })?;
-        if type_tree.is_empty() {
-            let raw = parse_raw_text_asset_data(object.raw_data(), object.byte_order())?;
-            serialize_raw_text_asset_data(
-                &raw.name,
-                replacement_bytes,
-                &raw.trailing_bytes,
-                object.byte_order(),
-            )
-        } else {
-            let serialized_properties = object.as_unity_class().serialized_properties();
-            serialize_object_with_typetree(type_tree, &serialized_properties).map_err(|err| {
-                invalid_data(format!("Failed to serialize TextAsset object: {err}"))
-            })?
-        }
-    } else {
-        let raw = parse_raw_text_asset_data(object.raw_data(), object.byte_order())?;
-        serialize_raw_text_asset_data(
-            &raw.name,
-            replacement_bytes,
-            &raw.trailing_bytes,
-            object.byte_order(),
-        )
-    };
-
-    rebuild_serialized_file_bytes(serialized_file_bytes, &file, path_id, &new_object_bytes)
-}
-
-fn rebuild_serialized_file_bytes(
-    serialized_file_bytes: &[u8],
-    file: &unity_asset_binary::asset::SerializedFile,
-    replaced_path_id: i64,
-    new_object_bytes: &[u8],
-) -> AppResult<Vec<u8>> {
-    let data_offset = usize::try_from(file.header.data_offset).map_err(|_| {
-        invalid_data(format!(
-            "Serialized file data offset is too large: {}",
-            file.header.data_offset
-        ))
-    })?;
-    if data_offset > serialized_file_bytes.len() {
-        return Err(invalid_data(format!(
-            "Serialized file data offset {} exceeds file length {}",
-            data_offset,
-            serialized_file_bytes.len()
-        )));
-    }
-
-    let field_offsets = locate_object_table_field_offsets(serialized_file_bytes)?;
-    if field_offsets.len() != file.objects.len() {
-        return Err(invalid_data(format!(
-            "Object table count mismatch: located {} entries but parsed {} objects",
-            field_offsets.len(),
-            file.objects.len()
-        )));
-    }
-
-    let mut objects_by_byte_start: Vec<_> = file.objects.iter().collect();
-    objects_by_byte_start.sort_by_key(|object| object.byte_start);
-
-    let mut rebuilt = serialized_file_bytes[..data_offset].to_vec();
-    let mut rewritten_objects = HashMap::with_capacity(file.objects.len());
-    let mut source_cursor = data_offset;
-
-    for object in objects_by_byte_start {
-        let original_object_start = usize::try_from(object.byte_start)
-            .map_err(|_| invalid_data(format!("Object {} byte_start overflow", object.path_id)))?;
-        let original_object_bytes = file
-            .object_bytes(object)
-            .map_err(|err| invalid_data(format!("Failed to read object bytes: {err}")))?;
-        let original_object_end = original_object_start
-            .checked_add(original_object_bytes.len())
-            .ok_or_else(|| {
-                invalid_data(format!("Object {} byte range overflow", object.path_id))
-            })?;
-
-        if original_object_start < source_cursor {
-            return Err(invalid_data(format!(
-                "Object {} overlaps a previous object range",
-                object.path_id
-            )));
-        }
-
-        rebuilt.extend_from_slice(
-            serialized_file_bytes
-                .get(source_cursor..original_object_start)
-                .ok_or_else(|| {
-                    invalid_data(format!(
-                        "Object {} starts outside serialized file bounds",
-                        object.path_id
-                    ))
-                })?,
-        );
-
-        let object_bytes = if object.path_id == replaced_path_id {
-            new_object_bytes.to_vec()
-        } else {
-            original_object_bytes.to_vec()
-        };
-
-        let byte_start = u64::try_from(rebuilt.len())
-            .map_err(|_| invalid_data("Rebuilt serialized file exceeded supported size"))?;
-        let byte_size = u32::try_from(object_bytes.len()).map_err(|_| {
-            invalid_data(format!(
-                "Object {} is too large to encode: {} bytes",
-                object.path_id,
-                object_bytes.len()
-            ))
-        })?;
-        rebuilt.extend_from_slice(&object_bytes);
-        rewritten_objects.insert(object.path_id, (byte_start, byte_size));
-        source_cursor = original_object_end;
-    }
-
-    rebuilt.extend_from_slice(
-        serialized_file_bytes
-            .get(source_cursor..)
-            .ok_or_else(|| invalid_data("Serialized file tail starts outside file bounds"))?,
+    let raw = text_asset(&file, path_id)?;
+    let header = file.header();
+    let target = file
+        .object(path_id)
+        .ok_or_else(|| invalid_data("Missing TextAsset"))?;
+    let range = target.info().bytes.clone();
+    let script_len = i32::try_from(replacement_bytes.len())
+        .map_err(|_| invalid_data("TextAsset script is too large"))?;
+    let mut output = serialized_file_bytes[..range.start].to_vec();
+    let name_size = (4 + raw.name.len()).next_multiple_of(4);
+    output.extend_from_slice(&target.raw_data()[..name_size]);
+    output.extend_from_slice(&match header.endian {
+        Endian::Big => script_len.to_be_bytes(),
+        Endian::Little => script_len.to_le_bytes(),
+    });
+    output.extend_from_slice(replacement_bytes);
+    output.resize(
+        range.start + (output.len() - range.start).next_multiple_of(4),
+        0,
     );
+    output.extend_from_slice(raw.trailing_bytes);
+    let new_size = output.len() - range.start;
+    output.extend_from_slice(&serialized_file_bytes[range.end..]);
 
-    for (object, field_offsets) in file.objects.iter().zip(field_offsets.iter()) {
-        let (new_byte_start, new_byte_size) = rewritten_objects
-            .get(&object.path_id)
-            .copied()
-            .ok_or_else(|| invalid_data(format!("Missing rebuilt object {}", object.path_id)))?;
-        let relative_start = new_byte_start
-            .checked_sub(file.header.data_offset)
-            .ok_or_else(|| {
-                invalid_data(format!(
-                    "Object {} byte_start {} precedes data offset {}",
-                    object.path_id, new_byte_start, file.header.data_offset
-                ))
-            })?;
-        write_object_byte_start(
-            &mut rebuilt,
-            file.header.version,
-            file.header.byte_order(),
-            field_offsets.byte_start_offset,
-            relative_start,
-        )?;
-        write_u32(
-            &mut rebuilt,
-            file.header.byte_order(),
-            field_offsets.byte_size_offset,
-            new_byte_size,
-        )?;
-    }
-
-    let new_file_size = u64::try_from(rebuilt.len())
-        .map_err(|_| invalid_data("Rebuilt serialized file exceeded supported size"))?;
-    write_serialized_file_header(&mut rebuilt, &file.header, new_file_size)?;
-    Ok(rebuilt)
-}
-
-fn locate_object_table_field_offsets(
-    serialized_file_bytes: &[u8],
-) -> AppResult<Vec<ObjectTableFieldOffsets>> {
-    let mut reader = BinaryReader::new(serialized_file_bytes, ByteOrder::Big);
-    let header = SerializedFileHeader::from_reader(&mut reader)
-        .map_err(|err| invalid_data(format!("Failed to parse serialized file header: {err}")))?;
-    reader.set_byte_order(header.byte_order());
-
-    if header.version >= 7 {
-        reader
-            .read_cstring()
-            .map_err(|err| invalid_data(format!("Failed to read unity version string: {err}")))?;
-    }
-    if header.version >= 8 {
-        reader
-            .read_i32()
-            .map_err(|err| invalid_data(format!("Failed to read target platform: {err}")))?;
-    }
-    let enable_type_tree = if header.version >= 13 {
-        reader
-            .read_bool()
-            .map_err(|err| invalid_data(format!("Failed to read TypeTree flag: {err}")))?
+    // The generic Unity writer sorts and aligns every object. Only patch the
+    // changed record and subsequent offsets so gaps, tails and order survive.
+    let table = object_table(&file, serialized_file_bytes)
+        .map_err(|err| invalid_data(format!("Invalid Unity object table: {err}")))?;
+    let metadata_start = if header.version < 9 {
+        output.len() - header.metadata.len()
     } else {
-        false
+        header.metadata.start
     };
-
-    let type_count = reader
-        .read_i32()
-        .map_err(|err| invalid_data(format!("Failed to read type count: {err}")))?;
-    if type_count < 0 {
-        return Err(invalid_data(format!(
-            "Negative serialized type count: {type_count}"
-        )));
-    }
-    for _ in 0..type_count {
-        SerializedType::from_reader(&mut reader, header.version, enable_type_tree, false)
-            .map_err(|err| invalid_data(format!("Failed to skip serialized type: {err}")))?;
-    }
-
-    let big_id_enabled = if header.version >= 7 && header.version < 14 {
-        reader
-            .read_i32()
-            .map_err(|err| invalid_data(format!("Failed to read big ID flag: {err}")))?
-            != 0
-    } else {
-        false
-    };
-
-    let object_count = reader
-        .read_i32()
-        .map_err(|err| invalid_data(format!("Failed to read object count: {err}")))?;
-    if object_count < 0 {
-        return Err(invalid_data(format!(
-            "Negative serialized object count: {object_count}"
-        )));
-    }
-
-    let mut offsets = Vec::with_capacity(object_count as usize);
-    for _ in 0..object_count {
-        if big_id_enabled {
-            reader
-                .read_i64()
-                .map_err(|err| invalid_data(format!("Failed to read object path ID: {err}")))?;
-        } else if header.version < 14 {
-            reader
-                .read_i32()
-                .map_err(|err| invalid_data(format!("Failed to read object path ID: {err}")))?;
-        } else {
-            reader
-                .align()
-                .map_err(|err| invalid_data(format!("Failed to align object path ID: {err}")))?;
-            reader
-                .read_i64()
-                .map_err(|err| invalid_data(format!("Failed to read object path ID: {err}")))?;
-        }
-
-        let byte_start_offset = usize::try_from(reader.position())
-            .map_err(|_| invalid_data("Object byte_start offset overflow"))?;
-        if header.version >= 22 {
-            reader
-                .read_i64()
-                .map_err(|err| invalid_data(format!("Failed to read object byte_start: {err}")))?;
-        } else {
-            reader
-                .read_u32()
-                .map_err(|err| invalid_data(format!("Failed to read object byte_start: {err}")))?;
-        }
-        let byte_size_offset = usize::try_from(reader.position())
-            .map_err(|_| invalid_data("Object byte_size offset overflow"))?;
-        reader
-            .read_u32()
-            .map_err(|err| invalid_data(format!("Failed to read object byte_size: {err}")))?;
-        reader
-            .read_i32()
-            .map_err(|err| invalid_data(format!("Failed to read object type index: {err}")))?;
-
-        if header.version < 16 {
-            reader
-                .read_u16()
-                .map_err(|err| invalid_data(format!("Failed to read object class ID: {err}")))?;
-        }
-        if header.version < 11 {
-            reader
-                .read_u16()
-                .map_err(|err| invalid_data(format!("Failed to read is_destroyed flag: {err}")))?;
-        }
-        if (11..17).contains(&header.version) {
-            reader.read_i16().map_err(|err| {
-                invalid_data(format!("Failed to read object script type index: {err}"))
-            })?;
-        }
-        if header.version == 15 || header.version == 16 {
-            reader
-                .read_u8()
-                .map_err(|err| invalid_data(format!("Failed to read stripped flag: {err}")))?;
-        }
-
-        offsets.push(ObjectTableFieldOffsets {
-            byte_start_offset,
-            byte_size_offset,
-        });
-    }
-
-    if header.version >= 11 {
-        let script_count = reader
-            .read_i32()
-            .map_err(|err| invalid_data(format!("Failed to read script count: {err}")))?;
-        if script_count < 0 {
-            return Err(invalid_data(format!(
-                "Negative script type count: {script_count}"
-            )));
-        }
-        for _ in 0..script_count {
-            LocalSerializedObjectIdentifier::from_reader(&mut reader, header.version)
-                .map_err(|err| invalid_data(format!("Failed to skip script type: {err}")))?;
+    for (object, field) in file.objects().iter().zip(table) {
+        let field = metadata_start + field;
+        if object.path_id.0 == path_id {
+            let width = if header.version >= 22 { 8 } else { 4 };
+            write_u32(&mut output, header.endian, field + width, new_size)?;
+        } else if object.bytes.start >= range.end {
+            let relative = object.bytes.start - range.len() + new_size - header.data_offset;
+            if header.version >= 22 {
+                write_u64(&mut output, header.endian, field, relative);
+            } else {
+                write_u32(&mut output, header.endian, field, relative)?;
+            }
+        } else if object.bytes.end > range.start {
+            return Err(invalid_data("Overlapping Unity object ranges"));
         }
     }
-
-    let external_count = reader
-        .read_i32()
-        .map_err(|err| invalid_data(format!("Failed to read external count: {err}")))?;
-    if external_count < 0 {
-        return Err(invalid_data(format!(
-            "Negative external reference count: {external_count}"
-        )));
-    }
-    for _ in 0..external_count {
-        FileIdentifier::from_reader(&mut reader, header.version)
-            .map_err(|err| invalid_data(format!("Failed to skip external reference: {err}")))?;
-    }
-
-    if header.version >= 20 {
-        let ref_type_count = reader
-            .read_i32()
-            .map_err(|err| invalid_data(format!("Failed to read ref type count: {err}")))?;
-        if ref_type_count < 0 {
-            return Err(invalid_data(format!(
-                "Negative ref type count: {ref_type_count}"
-            )));
-        }
-        for _ in 0..ref_type_count {
-            SerializedType::from_reader(&mut reader, header.version, enable_type_tree, true)
-                .map_err(|err| invalid_data(format!("Failed to skip ref type: {err}")))?;
-        }
-    }
-
-    if header.version >= 5 {
-        reader
-            .read_cstring()
-            .map_err(|err| invalid_data(format!("Failed to read user information: {err}")))?;
-    }
-
-    Ok(offsets)
-}
-
-fn write_serialized_file_header(
-    bytes: &mut [u8],
-    header: &SerializedFileHeader,
-    file_size: u64,
-) -> AppResult<()> {
-    let file_size_u32 = u32::try_from(file_size).map_err(|_| {
-        invalid_data(format!(
-            "Serialized file exceeds 32-bit header field: {file_size}"
-        ))
-    })?;
-    write_u32(bytes, ByteOrder::Big, 4, file_size_u32)?;
+    let size = output.len();
     if header.version >= 22 {
-        let file_size_i64 = i64::try_from(file_size)
-            .map_err(|_| invalid_data(format!("Serialized file is too large: {file_size}")))?;
-        write_i64(bytes, ByteOrder::Big, 24, file_size_i64)?;
-    }
-    Ok(())
-}
-
-fn write_object_byte_start(
-    bytes: &mut [u8],
-    version: u32,
-    byte_order: ByteOrder,
-    offset: usize,
-    relative_start: u64,
-) -> AppResult<()> {
-    if version >= 22 {
-        let relative_start_i64 = i64::try_from(relative_start).map_err(|_| {
-            invalid_data(format!("Object byte_start is too large: {relative_start}"))
-        })?;
-        write_i64(bytes, byte_order, offset, relative_start_i64)
+        write_u64(&mut output, Endian::Big, 24, size);
     } else {
-        let relative_start_u32 = u32::try_from(relative_start).map_err(|_| {
-            invalid_data(format!(
-                "Object byte_start exceeds 32-bit range: {relative_start}"
-            ))
-        })?;
-        write_u32(bytes, byte_order, offset, relative_start_u32)
+        write_u32(&mut output, Endian::Big, 4, size)?;
     }
+    Ok(output)
 }
 
-fn write_u32(bytes: &mut [u8], byte_order: ByteOrder, offset: usize, value: u32) -> AppResult<()> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| invalid_data("u32 write offset overflow"))?;
-    let slot = bytes
-        .get_mut(offset..end)
-        .ok_or_else(|| invalid_data(format!("u32 write out of bounds at offset {offset}")))?;
-    let raw = match byte_order {
-        ByteOrder::Big => value.to_be_bytes(),
-        ByteOrder::Little => value.to_le_bytes(),
-    };
-    slot.copy_from_slice(&raw);
+// ObjectInfo exposes data ranges but not the location of each metadata record.
+// Walk the schema with the SDK's tree reader, checking every record before use.
+fn object_table(file: &SerializedFile, bytes: &[u8]) -> unity_asset_binary::Result<Vec<usize>> {
+    let header = file.header();
+    let v = header.version;
+    let mut reader = BinaryReader::new(&bytes[header.metadata.clone()], header.endian);
+    if v >= 7 {
+        reader.cstring()?;
+    }
+    if v >= 8 {
+        reader.i32()?;
+    }
+    if v >= 13 {
+        reader.u8()?;
+    }
+    let common = CommonStrings::default();
+    if reader.u32()? as usize != file.types().len() {
+        return Err(UnityAssetError::format("mismatched Unity type count"));
+    }
+    for ty in file.types() {
+        reader.i32()?;
+        if v >= 16 {
+            reader.u8()?;
+        }
+        if v >= 17 {
+            reader.i16()?;
+        }
+        if ty.script_id.is_some() {
+            reader.read_slice(16)?;
+        }
+        if v >= 13 {
+            reader.read_slice(16)?;
+        }
+        if file.enable_type_tree() {
+            TreeBlob::parse(&mut reader, v, &common)?;
+            if v >= 21 {
+                reader.u32()?;
+                reader.read_slice(4 * ty.type_dependencies.len())?;
+            }
+        }
+    }
+    if (7..14).contains(&v) {
+        reader.i32()?;
+    }
+    if reader.u32()? as usize != file.objects().len() {
+        return Err(UnityAssetError::format("mismatched Unity object count"));
+    }
+    let mut fields = Vec::with_capacity(file.objects().len());
+    for obj in file.objects() {
+        if v >= 14 {
+            reader.align(4)?;
+        }
+        let id = if file.big_id_enabled() || v >= 14 {
+            reader.i64()?
+        } else {
+            i64::from(reader.i32()?)
+        };
+        fields.push(reader.position());
+        let start = if v >= 22 {
+            reader.u64()?
+        } else {
+            u64::from(reader.u32()?)
+        };
+        let size = reader.u32()? as usize;
+        if id != obj.path_id.0
+            || start != (obj.bytes.start - header.data_offset) as u64
+            || size != obj.bytes.len()
+            || reader.i32()? != obj.raw_type_id
+        {
+            return Err(UnityAssetError::format("mismatched Unity object record"));
+        }
+        if v < 16 {
+            reader.u16()?;
+        }
+        if v < 17 {
+            reader.i16()?;
+        }
+        if matches!(v, 15 | 16) {
+            reader.u8()?;
+        }
+    }
+    Ok(fields)
+}
+
+fn write_u32(bytes: &mut [u8], endian: Endian, offset: usize, value: usize) -> AppResult<()> {
+    let value = u32::try_from(value).map_err(|_| invalid_data("Unity field exceeds 32 bits"))?;
+    bytes[offset..offset + 4].copy_from_slice(&match endian {
+        Endian::Big => value.to_be_bytes(),
+        Endian::Little => value.to_le_bytes(),
+    });
     Ok(())
 }
 
-fn write_i64(bytes: &mut [u8], byte_order: ByteOrder, offset: usize, value: i64) -> AppResult<()> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| invalid_data("i64 write offset overflow"))?;
-    let slot = bytes
-        .get_mut(offset..end)
-        .ok_or_else(|| invalid_data(format!("i64 write out of bounds at offset {offset}")))?;
-    let raw = match byte_order {
-        ByteOrder::Big => value.to_be_bytes(),
-        ByteOrder::Little => value.to_le_bytes(),
+fn write_u64(bytes: &mut [u8], endian: Endian, offset: usize, value: usize) {
+    bytes[offset..offset + 8].copy_from_slice(&match endian {
+        Endian::Big => (value as u64).to_be_bytes(),
+        Endian::Little => (value as u64).to_le_bytes(),
+    });
+}
+
+fn text_asset(file: &SerializedFile, path_id: i64) -> AppResult<RawTextAssetData<'_>> {
+    let object = file
+        .object(path_id)
+        .ok_or_else(|| invalid_data(format!("Missing TextAsset {path_id}")))?;
+    if object.info().class_id.0 != TEXT_ASSET {
+        return Err(invalid_data(format!("Object {path_id} is not a TextAsset")));
+    }
+    let mut reader = BinaryReader::new(object.raw_data(), file.header().endian);
+    let parse = |reader: &mut BinaryReader<'_>| -> unity_asset_binary::Result<_> {
+        let name_len = reader.u32()? as usize;
+        let name = reader.string(name_len)?;
+        reader.align(4)?;
+        let len = reader.u32()? as usize;
+        let start = reader.position();
+        reader.read_slice(len)?;
+        reader.align(4)?;
+        Ok((name, start..start + len, reader.position()))
     };
-    slot.copy_from_slice(&raw);
-    Ok(())
-}
-
-fn read_text_asset_bytes(object: &unity_asset_binary::object::UnityObject) -> AppResult<Vec<u8>> {
-    if object.class_id() != class_ids::TEXT_ASSET {
-        return Err(invalid_data(format!(
-            "Object {} is not a TextAsset (class_id={})",
-            object.path_id(),
-            object.class_id()
-        )));
-    }
-
-    if let Some(script_value) = object.get("m_Script")
-        && let Ok(bytes) = unity_value_to_bytes(script_value)
-    {
-        return Ok(bytes);
-    }
-
-    let raw = parse_raw_text_asset_data(object.raw_data(), object.byte_order())?;
-    Ok(raw.script)
-}
-
-fn parse_raw_text_asset_data(
-    raw_bytes: &[u8],
-    byte_order: ByteOrder,
-) -> AppResult<RawTextAssetData> {
-    let mut reader = BinaryReader::new(raw_bytes, byte_order);
-    let name = reader
-        .read_aligned_string()
-        .map_err(|err| invalid_data(format!("Failed to parse TextAsset name: {err}")))?;
-    let script_len = reader
-        .read_i32()
-        .map_err(|err| invalid_data(format!("Failed to parse TextAsset byte length: {err}")))?;
-    if script_len < 0 {
-        return Err(invalid_data(format!(
-            "Negative TextAsset byte length: {script_len}"
-        )));
-    }
-    let script = reader
-        .read_bytes(script_len as usize)
-        .map_err(|err| invalid_data(format!("Failed to read TextAsset bytes: {err}")))?;
-    reader
-        .align()
-        .map_err(|err| invalid_data(format!("Failed to align TextAsset byte array: {err}")))?;
-    let trailing_bytes = reader.remaining_slice().to_vec();
-
+    let (name, script, tail) = parse(&mut reader)
+        .map_err(|err| invalid_data(format!("Invalid TextAsset {path_id}: {err}")))?;
     Ok(RawTextAssetData {
         name,
-        script,
-        trailing_bytes,
+        script: &object.raw_data()[script],
+        trailing_bytes: &object.raw_data()[tail..],
     })
-}
-
-fn serialize_raw_text_asset_data(
-    name: &str,
-    script: &[u8],
-    trailing_bytes: &[u8],
-    byte_order: ByteOrder,
-) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(name.len() + script.len() + trailing_bytes.len() + 16);
-    push_i32(
-        &mut bytes,
-        byte_order,
-        i32::try_from(name.len()).unwrap_or(i32::MAX),
-    );
-    bytes.extend_from_slice(name.as_bytes());
-    align_vec(&mut bytes, 4);
-    push_i32(
-        &mut bytes,
-        byte_order,
-        i32::try_from(script.len()).unwrap_or(i32::MAX),
-    );
-    bytes.extend_from_slice(script);
-    align_vec(&mut bytes, 4);
-    bytes.extend_from_slice(trailing_bytes);
-    bytes
-}
-
-fn unity_value_to_bytes(value: &UnityValue) -> AppResult<Vec<u8>> {
-    if let Some(bytes) = value.as_bytes() {
-        return Ok(bytes.to_vec());
-    }
-
-    let Some(values) = value.as_array() else {
-        return Err(invalid_data("TextAsset m_Script is not a byte array"));
-    };
-    let mut bytes = Vec::with_capacity(values.len());
-    for value in values {
-        let Some(number) = value.as_i64() else {
-            return Err(invalid_data(
-                "TextAsset byte array contained a non-integer value",
-            ));
-        };
-        let byte = u8::try_from(number).map_err(|_| {
-            invalid_data(format!(
-                "TextAsset byte array contained out-of-range value {number}"
-            ))
-        })?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
-}
-
-fn bytes_to_unity_array_value(bytes: &[u8]) -> UnityValue {
-    UnityValue::Array(
-        bytes
-            .iter()
-            .map(|byte| UnityValue::Integer(i64::from(*byte)))
-            .collect(),
-    )
-}
-
-fn push_i32(buffer: &mut Vec<u8>, byte_order: ByteOrder, value: i32) {
-    let raw = match byte_order {
-        ByteOrder::Big => value.to_be_bytes(),
-        ByteOrder::Little => value.to_le_bytes(),
-    };
-    buffer.extend_from_slice(&raw);
-}
-
-fn align_vec(buffer: &mut Vec<u8>, alignment: usize) {
-    let remainder = buffer.len() % alignment;
-    if remainder != 0 {
-        buffer.resize(buffer.len() + (alignment - remainder), 0);
-    }
-}
-
-fn type_tree_for_object<'a>(
-    file: &'a unity_asset_binary::asset::SerializedFile,
-    object_info: &unity_asset_binary::asset::ObjectInfo,
-) -> Option<&'a TypeTree> {
-    if object_info.type_index >= 0 {
-        return file
-            .types
-            .get(object_info.type_index as usize)
-            .map(|serialized_type| &serialized_type.type_tree);
-    }
-
-    file.types
-        .iter()
-        .find(|serialized_type| serialized_type.class_id == object_info.type_id)
-        .map(|serialized_type| &serialized_type.type_tree)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -944,15 +506,16 @@ mod tests {
         Unity3dTextAssetEntry, is_level_text_asset_name,
         list_level_text_assets_from_serialized_file_bytes, list_text_assets,
         list_text_assets_from_bytes, read_level_text_assets_from_serialized_file_bytes,
-        read_text_asset, read_text_asset_from_bytes, replace_text_asset,
-        replace_text_asset_in_bundle_bytes, replace_text_asset_in_serialized_file_bytes,
+        read_text_asset, read_text_asset_from_bytes, read_text_assets_from_bytes,
+        replace_text_asset, replace_text_asset_in_bundle_bytes,
+        replace_text_asset_in_serialized_file_bytes,
     };
 
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use unity_asset_binary::asset::parse_serialized_file;
+    use unity_asset_binary::SerializedFile;
 
     use crate::io::unityfs::UnityFsBundle;
 
@@ -1013,10 +576,10 @@ mod tests {
         {
             let path = v1_5_1_fixture_path(&format!("assets/{name}"));
             let bytes = fs::read(&path).expect("read v1.5.1 SerializedFile fixture");
-            let file =
-                parse_serialized_file(bytes.clone()).expect("parse v1.5.1 SerializedFile fixture");
-            assert_eq!(file.unity_version, "4.2.1f4");
-            assert_eq!(file.object_count(), expected_objects);
+            let file = SerializedFile::from_bytes(bytes.clone())
+                .expect("parse v1.5.1 SerializedFile fixture");
+            assert_eq!(file.unity_version(), "4.2.1f4");
+            assert_eq!(file.objects().len(), expected_objects);
 
             let levels = list_level_text_assets_from_serialized_file_bytes(name, bytes)
                 .expect("scan v1.5.1 SerializedFile fixture");
@@ -1108,20 +671,15 @@ mod tests {
     }
 
     fn serialized_file_non_object_segments(serialized_file_bytes: &[u8]) -> Vec<Vec<u8>> {
-        let file = parse_serialized_file(serialized_file_bytes.to_vec())
+        let file = SerializedFile::from_bytes(serialized_file_bytes.to_vec())
             .expect("parse serialized file for non-object segment scan");
-        let data_offset = usize::try_from(file.header.data_offset).expect("data offset fits usize");
-        let mut objects_by_byte_start: Vec<_> = file.objects.iter().collect();
-        objects_by_byte_start.sort_by_key(|object| object.byte_start);
-
+        let mut objects_by_byte_start: Vec<_> = file.objects().iter().collect();
+        objects_by_byte_start.sort_by_key(|object| object.bytes.start);
         let mut segments = Vec::new();
-        let mut cursor = data_offset;
+        let mut cursor = file.header().data_offset;
         for object in objects_by_byte_start {
-            let object_start =
-                usize::try_from(object.byte_start).expect("object byte_start fits usize");
-            let object_bytes = file.object_bytes(object).expect("read object bytes");
-            let object_end = object_start + object_bytes.len();
-
+            let object_start = object.bytes.start;
+            let object_end = object.bytes.end;
             if object_start > cursor {
                 segments.push(serialized_file_bytes[cursor..object_start].to_vec());
             }
@@ -1160,6 +718,23 @@ mod tests {
                 .iter()
                 .any(|entry| entry.display_name == "level_49_data.bytes")
         );
+    }
+
+    #[test]
+    fn extracts_an_episode_in_selection_order() {
+        let path = sample_bundle_path();
+        let mut entries = list_text_assets(&path).unwrap();
+        entries.reverse();
+        let extracted = read_text_assets_from_bytes("episode", fs::read(&path).unwrap(), &entries)
+            .expect("extract episode");
+        assert_eq!(extracted.len(), 45);
+        for (asset, entry) in extracted.iter().zip(&entries) {
+            assert_eq!(asset.display_name, entry.display_name);
+            assert!(!asset.bytes.is_empty());
+            if asset.display_name == "level_05_data.bytes" {
+                assert_eq!(asset.bytes, fs::read(extracted_level_path()).unwrap());
+            }
+        }
     }
 
     #[test]
@@ -1234,6 +809,20 @@ mod tests {
         let rewritten_segments = serialized_file_non_object_segments(&rewritten_serialized_file);
 
         assert_eq!(rewritten_segments, original_segments);
+
+        let original = read_text_asset_from_bytes("original", &bundle_bytes, &entry)
+            .expect("read original script");
+        let restored = replace_text_asset_in_serialized_file_bytes(
+            &rewritten_serialized_file,
+            &entry,
+            &original,
+        )
+        .expect("restore original script");
+        assert_eq!(restored.len(), original_serialized_file.len());
+        assert!(
+            restored == original_serialized_file,
+            "restored file must be byte-identical"
+        );
     }
 
     #[test]
@@ -1268,7 +857,7 @@ mod tests {
             .expect("BADPIGGIES_UNITY3D_SMOKE_PATH must point to a .unity3d file");
         let bundle_bytes = fs::read(&bundle_path).expect("read external bundle bytes");
 
-        let entries = list_text_assets_from_bytes(&bundle_path, &bundle_bytes)
+        let entries = list_text_assets_from_bytes(&bundle_path, bundle_bytes.clone())
             .expect("list text assets from external bundle");
         let entry = level_05_entry(&entries);
         let replacement = b"copilot-external-unity3d-smoke".to_vec();

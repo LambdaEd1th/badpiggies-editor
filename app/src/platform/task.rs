@@ -1,18 +1,6 @@
-#[cfg(not(target_arch = "wasm32"))]
-use futures_timer::Delay;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
-#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-#[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::JsFuture;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn sleep_ms(milliseconds: u64) {
-    Delay::new(Duration::from_millis(milliseconds)).await;
-}
-
-#[cfg(target_arch = "wasm32")]
 pub async fn sleep_ms(milliseconds: u64) {
     let promise = js_sys::Promise::new(&mut |resolve, reject| {
         let Some(window) = web_sys::window() else {

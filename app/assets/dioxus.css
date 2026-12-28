@@ -191,29 +191,6 @@ body,
     color: var(--color-text);
 }
 
-html.native-wgpu-host,
-html.native-wgpu-host body,
-html.native-wgpu-host #main,
-html.native-wgpu-host .app-shell,
-html.native-wgpu-host .rton-center-panel,
-html.native-wgpu-host .rton-editor-stage,
-html.native-wgpu-host .center-pane,
-html.native-wgpu-host .canvas-host,
-html.native-wgpu-host #editor-canvas {
-    background: transparent;
-}
-
-html.native-wgpu-host .rton-center-panel {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-}
-
-html.native-wgpu-host .save-editor.native-render-surface,
-html.native-wgpu-host .save-editor.native-render-surface .contraption-preview-scroll,
-html.native-wgpu-host .save-editor.native-render-surface #contraption-preview-canvas {
-    background: transparent;
-}
-
 body,
 button,
 input,

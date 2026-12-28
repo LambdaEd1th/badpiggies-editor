@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::error::{AppError, AppResult};
 use crate::domain::parser::{parse_level, serialize_level};
 use crate::domain::types::LevelData;
 use crate::io::crypto::{SaveFileType, decrypt_save_file, encrypt_save_file};
@@ -7,7 +8,7 @@ use crate::io::save::parser::{SaveData, parse_save_data, serialize_save_data};
 use crate::io::unity3d::{
     ExtractedUnityTextAsset, Unity3dTextAssetEntry,
     list_level_text_assets_from_serialized_file_bytes, list_text_assets_from_bytes,
-    read_level_text_assets_from_serialized_file_bytes, read_text_asset_from_bytes,
+    read_level_text_assets_from_serialized_file_bytes, read_text_assets_from_bytes,
     replace_text_asset_in_bundle_bytes, replace_text_asset_in_serialized_file_bytes,
 };
 
@@ -20,6 +21,48 @@ pub enum LevelFormat {
 }
 
 impl LevelFormat {
+    pub fn from_path(path: impl AsRef<std::path::Path>) -> Option<Self> {
+        let ext = path.as_ref().extension()?.to_str()?;
+        match ext.to_ascii_lowercase().as_str() {
+            "bytes" => Some(Self::Bytes),
+            "yaml" | "yml" => Some(Self::Yaml),
+            "toml" => Some(Self::Toml),
+            _ => None,
+        }
+    }
+
+    pub fn export_name(self, name: &str) -> String {
+        let stem = name
+            .rsplit_once('.')
+            .filter(|_| Self::from_path(name).is_some())
+            .map_or(name, |(stem, _)| stem);
+        format!("{stem}.{}", self.extension())
+    }
+
+    pub fn parse(self, bytes: Vec<u8>) -> AppResult<LevelData> {
+        match self {
+            Self::Bytes => Ok(parse_level(bytes)?),
+            Self::Yaml => {
+                yaml_serde::from_slice(&bytes).map_err(|e| AppError::invalid_data(e.to_string()))
+            }
+            Self::Toml => {
+                toml::from_slice(&bytes).map_err(|e| AppError::invalid_data(e.to_string()))
+            }
+        }
+    }
+
+    pub fn encode(self, level: &LevelData) -> AppResult<Vec<u8>> {
+        match self {
+            Self::Bytes => Ok(serialize_level(level)),
+            Self::Yaml => yaml_serde::to_string(level)
+                .map(String::into_bytes)
+                .map_err(|e| AppError::invalid_data(e.to_string())),
+            Self::Toml => toml::to_string_pretty(level)
+                .map(String::into_bytes)
+                .map_err(|e| AppError::invalid_data(e.to_string())),
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Bytes => "bytes",
@@ -65,11 +108,11 @@ pub enum WorkerRequest {
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
-    ReadUnityTextAsset {
+    ReadUnityTextAssets {
         bundle_name: String,
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
-        entry: Unity3dTextAssetEntry,
+        entries: Vec<Unity3dTextAssetEntry>,
     },
     ReplaceUnityTextAsset {
         #[serde(with = "serde_bytes")]
@@ -153,29 +196,14 @@ pub fn perform_worker_request(request: WorkerRequest) -> WorkerResponse {
 fn perform(request: WorkerRequest) -> Result<WorkerResponse, String> {
     match request {
         WorkerRequest::Ping => Ok(WorkerResponse::Pong),
-        WorkerRequest::ParseLevel { bytes, format } => {
-            let level = match format {
-                LevelFormat::Bytes => parse_level(bytes).map_err(|error| error.to_string())?,
-                LevelFormat::Yaml => serde_yaml::from_slice(&bytes).map_err(|e| e.to_string())?,
-                LevelFormat::Toml => {
-                    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-                    toml::from_str(&text).map_err(|e| e.to_string())?
-                }
-            };
-            Ok(WorkerResponse::Level { level })
-        }
-        WorkerRequest::SerializeLevel { level, format } => {
-            let bytes = match format {
-                LevelFormat::Bytes => serialize_level(&level),
-                LevelFormat::Yaml => serde_yaml::to_string(&level)
-                    .map_err(|e| e.to_string())?
-                    .into_bytes(),
-                LevelFormat::Toml => toml::to_string_pretty(&level)
-                    .map_err(|e| e.to_string())?
-                    .into_bytes(),
-            };
-            Ok(WorkerResponse::Bytes { bytes })
-        }
+        WorkerRequest::ParseLevel { bytes, format } => format
+            .parse(bytes)
+            .map(|level| WorkerResponse::Level { level })
+            .map_err(|error| error.to_string()),
+        WorkerRequest::SerializeLevel { level, format } => format
+            .encode(&level)
+            .map(|bytes| WorkerResponse::Bytes { bytes })
+            .map_err(|error| error.to_string()),
         WorkerRequest::DecryptSave { file_type, bytes } => decrypt_save_file(&file_type, &bytes)
             .map(|bytes| WorkerResponse::Bytes { bytes })
             .map_err(|error| error.to_string()),
@@ -189,16 +217,16 @@ fn perform(request: WorkerRequest) -> Result<WorkerResponse, String> {
             bytes: serialize_save_data(&data).into_bytes(),
         }),
         WorkerRequest::ListUnityTextAssets { bundle_name, bytes } => {
-            list_text_assets_from_bytes(&bundle_name, &bytes)
+            list_text_assets_from_bytes(&bundle_name, bytes)
                 .map(|entries| WorkerResponse::UnityEntries { entries })
                 .map_err(|error| error.to_string())
         }
-        WorkerRequest::ReadUnityTextAsset {
+        WorkerRequest::ReadUnityTextAssets {
             bundle_name,
             bytes,
-            entry,
-        } => read_text_asset_from_bytes(&bundle_name, &bytes, &entry)
-            .map(|bytes| WorkerResponse::Bytes { bytes })
+            entries,
+        } => read_text_assets_from_bytes(&bundle_name, bytes, &entries)
+            .map(|assets| WorkerResponse::ExtractedUnityTextAssets { assets })
             .map_err(|error| error.to_string()),
         WorkerRequest::ReplaceUnityTextAsset {
             bytes,
@@ -330,6 +358,24 @@ mod tests {
             format: LevelFormat::Bytes,
         });
         assert!(matches!(decoded, WorkerResponse::Level { .. }));
+    }
+
+    #[test]
+    fn text_level_formats_roundtrip_tagged_objects_and_unicode() {
+        let yaml = "roots: [0]\nobjects:\n  - !Parent {name: 'Groupe 甲', position: {x: -0.5, y: 2, z: 0}, children: [], parent: null}";
+        let level = LevelFormat::Yaml.parse(yaml.as_bytes().to_vec()).unwrap();
+        for format in [LevelFormat::Yaml, LevelFormat::Toml] {
+            let encoded = format.encode(&level).unwrap();
+            let decoded = format.parse(encoded).unwrap();
+            assert_eq!(
+                LevelFormat::Bytes.encode(&decoded).unwrap(),
+                LevelFormat::Bytes.encode(&level).unwrap()
+            );
+        }
+        assert_eq!(LevelFormat::from_path("L.1.YML"), Some(LevelFormat::Yaml));
+        assert_eq!(LevelFormat::Toml.export_name("L.1.YML"), "L.1.toml");
+        assert_eq!(LevelFormat::Yaml.export_name("L.1"), "L.1.yaml");
+        assert_eq!(LevelFormat::from_path("L.1.txt"), None);
     }
 
     #[test]

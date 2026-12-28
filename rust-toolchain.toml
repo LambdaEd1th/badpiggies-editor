@@ -1,5 +1,5 @@
 [toolchain]
 channel = "stable"
-components = ["clippy", "rustfmt"]
+components = ["clippy", "rustfmt", "llvm-tools-preview"]
 targets = ["wasm32-unknown-unknown"]
 profile = "minimal"

@@ -12,7 +12,7 @@ use crate::platform::processing;
 
 pub async fn import_level(mut state: Signal<EditorState>, name: String, bytes: Vec<u8>) {
     state.write().active_mut().status = localized_with(state, "status_loading", "name", &name);
-    let format = level_format(&name);
+    let format = LevelFormat::from_path(&name).unwrap_or(LevelFormat::Bytes);
     let request = WorkerRequest::ParseLevel { bytes, format };
     match processing::perform(request).await {
         Ok(WorkerResponse::Level { level }) => state.write().load_level(name, level),
@@ -167,76 +167,28 @@ pub async fn open_unity_assets_file(
 }
 
 pub fn extract_unity_levels(mut state: Signal<EditorState>) {
+    let Some(request) = state.write().take_unity_extraction() else {
+        return;
+    };
     spawn(async move {
-        let (source, bundle_name, bundle_bytes, entries) = {
-            let editor = state.read();
-            let Some(bundle) = editor.unity_bundle.as_ref() else {
-                return;
-            };
-            let entries = bundle
-                .selected
-                .iter()
-                .filter_map(|index| bundle.entries.get(*index).cloned())
-                .collect::<Vec<_>>();
-            (
-                bundle.source,
-                bundle.name.clone(),
-                bundle.bytes.clone(),
-                entries,
-            )
-        };
-        if entries.is_empty() {
-            return;
-        }
-        state.write().modal = None;
-        match source {
-            UnityAssetSource::Bundle => {
-                for entry in entries {
-                    let request = WorkerRequest::ReadUnityTextAsset {
-                        bundle_name: bundle_name.clone(),
-                        bytes: bundle_bytes.clone(),
-                        entry: entry.clone(),
-                    };
-                    match processing::perform(request).await {
-                        Ok(WorkerResponse::Bytes { bytes }) => {
-                            import_level(state, level_file_name(&entry.display_name), bytes).await;
-                        }
-                        Ok(_) => {
-                            state.write().active_mut().status =
-                                localized(state, "status_unexpected_worker_response");
-                        }
-                        Err(error) => state.write().active_mut().status = error,
-                    }
+        match processing::perform(request).await {
+            Ok(WorkerResponse::ExtractedUnityTextAssets { assets }) => {
+                for asset in assets {
+                    import_level(state, level_file_name(&asset.display_name), asset.bytes).await;
                 }
             }
-            UnityAssetSource::SerializedFile => {
-                let request = WorkerRequest::ReadUnitySerializedFileLevels {
-                    asset_name: bundle_name,
-                    bytes: bundle_bytes,
-                    entries,
-                };
-                match processing::perform(request).await {
-                    Ok(WorkerResponse::ExtractedUnityTextAssets { assets }) => {
-                        for asset in assets {
-                            import_level(state, level_file_name(&asset.display_name), asset.bytes)
-                                .await;
-                        }
-                    }
-                    Ok(_) => {
-                        state.write().active_mut().status =
-                            localized(state, "status_unexpected_worker_response");
-                    }
-                    Err(error) => state.write().active_mut().status = error,
-                }
+            Ok(_) => {
+                state.write().active_mut().status =
+                    localized(state, "status_unexpected_worker_response");
             }
+            Err(error) => state.write().active_mut().status = error,
         }
-        state.write().unity_bundle = None;
     });
 }
 
 pub fn replace_unity_level(mut state: Signal<EditorState>) {
     spawn(async move {
-        let (level, source, asset_name, asset_bytes, entry) = {
+        let (revision, level, source, asset_name, asset_bytes, entry) = {
             let editor = state.read();
             let Some(level) = editor.active().level.clone() else {
                 return;
@@ -254,6 +206,7 @@ pub fn replace_unity_level(mut state: Signal<EditorState>) {
                 return;
             };
             (
+                editor.active().revision,
                 level,
                 bundle.source,
                 bundle.name.clone(),
@@ -295,11 +248,7 @@ pub fn replace_unity_level(mut state: Signal<EditorState>) {
             Ok(WorkerResponse::Bytes { bytes }) => {
                 state.write().modal = None;
                 state.write().unity_bundle = None;
-                let extension = match source {
-                    UnityAssetSource::Bundle => "unity3d",
-                    UnityAssetSource::SerializedFile => "assets",
-                };
-                save_bytes(state, asset_name, bytes, extension).await;
+                save_bytes(state, Some(revision), asset_name, bytes);
             }
             Ok(_) => {
                 state.write().active_mut().status =
@@ -312,18 +261,18 @@ pub fn replace_unity_level(mut state: Signal<EditorState>) {
 
 pub fn export_level(mut state: Signal<EditorState>, format: LevelFormat) {
     spawn(async move {
-        let (level, file_name) = {
+        let (revision, level, file_name) = {
             let state = state.read();
             let tab = state.active();
             let Some(level) = tab.level.clone() else {
                 return;
             };
-            (level, export_level_name(&tab.file_name, format))
+            (tab.revision, level, format.export_name(&tab.file_name))
         };
         let request = WorkerRequest::SerializeLevel { level, format };
         match processing::perform(request).await {
             Ok(WorkerResponse::Bytes { bytes }) => {
-                save_bytes(state, file_name, bytes, format.extension()).await;
+                save_bytes(state, Some(revision), file_name, bytes);
             }
             Ok(_) => {
                 state.write().active_mut().status =
@@ -336,14 +285,15 @@ pub fn export_level(mut state: Signal<EditorState>, format: LevelFormat) {
 
 pub fn export_save(mut state: Signal<EditorState>) {
     spawn(async move {
-        let (file_name, file_type, xml) = {
+        let (revision, (file_name, _), file_type, xml) = {
             let state = state.read();
             let tab = state.active();
             let Some(save) = tab.save.as_ref() else {
                 return;
             };
             (
-                tab.file_name.clone(),
+                tab.revision,
+                save.export_name(&tab.file_name, false),
                 save.file_type,
                 save.xml.as_bytes().to_vec(),
             )
@@ -354,7 +304,7 @@ pub fn export_save(mut state: Signal<EditorState>) {
         };
         match processing::perform(request).await {
             Ok(WorkerResponse::Bytes { bytes }) => {
-                save_bytes(state, file_name, bytes, "dat").await;
+                save_bytes(state, Some(revision), file_name, bytes);
             }
             Ok(_) => {
                 state.write().active_mut().status =
@@ -367,75 +317,48 @@ pub fn export_save(mut state: Signal<EditorState>) {
 
 pub fn export_save_xml(state: Signal<EditorState>) {
     spawn(async move {
-        let (name, xml) = {
+        let (revision, name, xml) = {
             let editor = state.read();
             let tab = editor.active();
             let Some(save) = tab.save.as_ref() else {
                 return;
             };
-            let stem = tab
-                .file_name
-                .strip_suffix(".dat")
-                .or_else(|| tab.file_name.strip_suffix(".contraption"))
-                .or_else(|| tab.file_name.strip_suffix(".xml"))
-                .unwrap_or(&tab.file_name);
-            (format!("{stem}.xml"), save.xml.as_bytes().to_vec())
+            (
+                tab.revision,
+                save.export_name(&tab.file_name, true).0,
+                save.xml.as_bytes().to_vec(),
+            )
         };
-        save_bytes(state, name, xml, "xml").await;
+        save_bytes(state, Some(revision), name, xml);
     });
 }
 
 pub fn export_logs(state: Signal<EditorState>) {
-    spawn(async move {
-        let bytes = crate::platform::log_buffer::snapshot().into_bytes();
-        save_bytes(state, "badpiggies-editor.log".to_string(), bytes, "log").await;
-    });
+    let bytes = crate::platform::log_buffer::snapshot().into_bytes();
+    save_bytes(state, None, "badpiggies-editor.log".to_string(), bytes);
 }
 
-pub(crate) async fn save_bytes(
-    mut state: Signal<EditorState>,
-    name: String,
-    bytes: Vec<u8>,
-    extension: &'static str,
-) {
-    let export_filter = localized(state, "filter_export");
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .add_filter(export_filter, &[extension])
-        .set_file_name(&name)
-        .save_file()
-        .await
-    else {
-        return;
-    };
-    match file.write(&bytes).await {
-        Ok(()) => {
-            let mut state = state.write();
-            state.active_mut().dirty = false;
-            state.active_mut().status = state.t().get("status_exported");
-        }
-        Err(error) => state.write().active_mut().status = error.to_string(),
-    }
-}
-
-fn level_format(name: &str) -> LevelFormat {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
-        LevelFormat::Yaml
-    } else if lower.ends_with(".toml") {
-        LevelFormat::Toml
-    } else {
-        LevelFormat::Bytes
-    }
-}
-
-fn export_level_name(name: &str, format: LevelFormat) -> String {
-    let stem = name
-        .strip_suffix(".bytes")
-        .or_else(|| name.strip_suffix(".yaml"))
-        .or_else(|| name.strip_suffix(".yml"))
-        .or_else(|| name.strip_suffix(".toml"))
-        .unwrap_or(name);
-    format!("{stem}.{}", format.extension())
+fn save_bytes(mut state: Signal<EditorState>, revision: Option<u64>, name: String, bytes: Vec<u8>) {
+    use wasm_bindgen::JsCast;
+    let result = (|| {
+        let document = web_sys::window()
+            .and_then(|w| w.document())
+            .ok_or("Missing document")?;
+        let link = document
+            .create_element("a")
+            .map_err(|e| format!("{e:?}"))?
+            .unchecked_into::<web_sys::HtmlAnchorElement>();
+        let url = badpiggies_editor_app::platform::download::object_url(&bytes)?;
+        link.set_download(&name);
+        link.set_href(&url);
+        link.click();
+        dioxus::dioxus_core::spawn_forever(async move {
+            crate::platform::sleep_ms(30_000).await;
+            let _ = web_sys::Url::revoke_object_url(&url);
+        });
+        Ok(())
+    })();
+    state.write().finish_export(revision, result);
 }
 
 fn level_file_name(name: &str) -> String {

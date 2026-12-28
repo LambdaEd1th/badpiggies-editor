@@ -130,7 +130,7 @@ pub struct LevelRenderer {
     /// Pre-built sprite draw data.
     sprite_data: Vec<sprites::SpriteDrawData>,
     /// Detected background theme name.
-    bg_theme: Option<&'static str>,
+    pub(crate) bg_theme: Option<&'static str>,
     /// Background override text from BackgroundObject.
     bg_override_text: Option<String>,
     /// Cached background layer grouping/tile data (rebuilt at level load).

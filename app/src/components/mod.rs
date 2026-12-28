@@ -1,14 +1,12 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use badpiggies_editor_core::data::goal_animation::{
-    GoalAnimationState, parse_goal_animation_state, set_goal_animation_state,
+    GoalAnimationState, parse_goal_animation_state,
 };
 use badpiggies_editor_core::domain::level_warning::LevelWarningSeverity;
-use badpiggies_editor_core::domain::prefab_override::{
-    OverrideNode, parse_override_text, serialize_override_tree,
-};
+use badpiggies_editor_core::domain::prefab_override::{OverrideNode, parse_override_text};
 use badpiggies_editor_core::domain::types::{
-    DataType, LevelData, LevelObject, ObjectIndex, PrefabInstance, PrefabOverrideData, TerrainData,
+    DataType, LevelObject, ObjectIndex, PrefabInstance, TerrainData,
 };
 use badpiggies_editor_core::worker_protocol::LevelFormat;
 use dioxus::prelude::*;
@@ -23,6 +21,7 @@ use dioxus_html::HasFileData;
 
 use crate::app_actions::files;
 use crate::app_view::canvas::EditorCanvas;
+use crate::editor_state::properties::*;
 use crate::editor_state::{
     CanvasPointerState, EditorState, MobilePanel, Modal, ThemePreference, UnityAssetSource,
     UnityBundleMode,
@@ -39,79 +38,8 @@ use context_menu_transition::ContextMenuTransition;
 use save_editor::SaveEditor;
 use tools::{LevelWarningBadge, PreviewControls, ToolPanel};
 
-const AUTHOR_NAME: &str = "LambdaEd1th";
-const AUTHOR_URL: &str = "https://space.bilibili.com/8217621";
-const GITHUB_URL: &str = "https://github.com/LambdaEd1th/badpiggies-editor";
+use crate::dialog_content::*;
 const WORKSPACE_RESIZER_RUNTIME: &str = include_str!("../../assets/workspace_resizer.js");
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ShortcutSpec {
-    label_key: &'static str,
-    keys: &'static [&'static str],
-}
-
-const EDITING_SHORTCUTS: &[ShortcutSpec] = &[
-    ShortcutSpec {
-        label_key: "shortcuts_undo_action",
-        keys: &["⌘", "Z"],
-    },
-    ShortcutSpec {
-        label_key: "shortcuts_redo_action",
-        keys: &["⌘", "⇧", "Z"],
-    },
-    ShortcutSpec {
-        label_key: "menu_select_all",
-        keys: &["⌘", "A"],
-    },
-    ShortcutSpec {
-        label_key: "shortcuts_copy_action",
-        keys: &["⌘", "C"],
-    },
-    ShortcutSpec {
-        label_key: "shortcuts_cut_action",
-        keys: &["⌘", "X"],
-    },
-    ShortcutSpec {
-        label_key: "shortcuts_paste_action",
-        keys: &["⌘", "V"],
-    },
-    ShortcutSpec {
-        label_key: "shortcuts_duplicate_action",
-        keys: &["⌘", "D"],
-    },
-    ShortcutSpec {
-        label_key: "shortcuts_delete_action",
-        keys: &["Delete"],
-    },
-    ShortcutSpec {
-        label_key: "save_edit_deselect_all",
-        keys: &["Esc"],
-    },
-];
-
-const TOOL_SHORTCUTS: &[ShortcutSpec] = &[
-    ShortcutSpec {
-        label_key: "tool_select",
-        keys: &["V"],
-    },
-    ShortcutSpec {
-        label_key: "tool_box_select",
-        keys: &["M"],
-    },
-    ShortcutSpec {
-        label_key: "tool_draw_terrain",
-        keys: &["P"],
-    },
-    ShortcutSpec {
-        label_key: "tool_pan",
-        keys: &["H"],
-    },
-];
-
-const VIEW_SHORTCUTS: &[ShortcutSpec] = &[ShortcutSpec {
-    label_key: "menu_fit_view",
-    keys: &["F"],
-}];
 
 #[component]
 pub fn EditorShell() -> Element {
@@ -954,28 +882,6 @@ impl ImportKind {
             Self::UnityAssetsExtract | Self::UnityAssetsReplace => ".assets",
         }
     }
-
-    const fn filter_key(self) -> &'static str {
-        match self {
-            Self::Level => "filter_level_files",
-            Self::LevelText => "filter_level_text_files",
-            Self::Save => "filter_save_files",
-            Self::SaveXml => "filter_save_xml",
-            Self::UnityExtract | Self::UnityReplace => "filter_unity3d_files",
-            Self::UnityAssetsExtract | Self::UnityAssetsReplace => "filter_unity_assets_files",
-        }
-    }
-
-    const fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Self::Level => &["bytes"],
-            Self::LevelText => &["yaml", "yml", "toml"],
-            Self::Save => &["dat", "contraption", "xml"],
-            Self::SaveXml => &["xml"],
-            Self::UnityExtract | Self::UnityReplace => &["unity3d"],
-            Self::UnityAssetsExtract | Self::UnityAssetsReplace => &["assets"],
-        }
-    }
 }
 
 async fn import_picked_file(
@@ -1009,63 +915,37 @@ async fn import_picked_file(
     }
 }
 
-fn open_native_import_dialog(mut state: Signal<EditorState>, kind: ImportKind) {
-    state.write().menu_open = None;
-    let filter_name = state.read().t().get(kind.filter_key());
-    dioxus::dioxus_core::spawn_forever(async move {
-        let Some(file) = rfd::AsyncFileDialog::new()
-            .add_filter(filter_name, kind.extensions())
-            .pick_file()
-            .await
-        else {
-            return;
-        };
-        let name = file.file_name();
-        let bytes = file.read().await;
-        import_picked_file(state, kind, name, bytes).await;
-    });
-}
-
 #[component]
 fn FileMenuItem(label: String, kind: ImportKind, #[props(default)] disabled: bool) -> Element {
     let mut state = consume_context::<Signal<EditorState>>();
 
     rsx! {
-        if cfg!(target_arch = "wasm32") {
-            label {
-                class: if disabled { "menu-item file-menu-item disabled" } else { "menu-item file-menu-item" },
-                aria_disabled: disabled,
-                input {
-                    class: "file-menu-input",
-                    r#type: "file",
-                    accept: kind.accept(),
-                    disabled,
-                    onchange: move |event| {
-                        let Some(file) = event.files().into_iter().next() else {
-                            return;
-                        };
-                        let name = file.name();
-                        dioxus::dioxus_core::spawn_forever(async move {
-                            match file.read_bytes().await {
-                                Ok(bytes) => {
-                                    import_picked_file(state, kind, name, bytes.to_vec()).await;
-                                }
-                                Err(error) => {
-                                    state.write().active_mut().status = error.to_string();
-                                }
-                            }
-                        });
-                    }
-                }
-                span { "{label}" }
-            }
-        } else {
-            button {
-                class: "menu-item file-menu-item",
+        label {
+            class: if disabled { "menu-item file-menu-item disabled" } else { "menu-item file-menu-item" },
+            aria_disabled: disabled,
+            input {
+                class: "file-menu-input",
+                r#type: "file",
+                accept: kind.accept(),
                 disabled,
-                onclick: move |_| open_native_import_dialog(state, kind),
-                "{label}"
+                onchange: move |event| {
+                    let Some(file) = event.files().into_iter().next() else {
+                        return;
+                    };
+                    let name = file.name();
+                    dioxus::dioxus_core::spawn_forever(async move {
+                        match file.read_bytes().await {
+                            Ok(bytes) => {
+                                import_picked_file(state, kind, name, bytes.to_vec()).await;
+                            }
+                            Err(error) => {
+                                state.write().active_mut().status = error.to_string();
+                            }
+                        }
+                    });
+                }
             }
+            span { "{label}" }
         }
     }
 }
@@ -1076,17 +956,12 @@ mod import_filter_tests {
 
     #[test]
     fn import_filters_match_the_formats_each_action_can_parse() {
-        assert_eq!(ImportKind::Level.extensions(), &["bytes"]);
-        assert_eq!(ImportKind::LevelText.extensions(), &["yaml", "yml", "toml"]);
-        assert_eq!(
-            ImportKind::Save.extensions(),
-            &["dat", "contraption", "xml"]
-        );
-        assert_eq!(ImportKind::SaveXml.extensions(), &["xml"]);
-        assert_eq!(ImportKind::UnityExtract.extensions(), &["unity3d"]);
-        assert_eq!(ImportKind::UnityAssetsExtract.extensions(), &["assets"]);
-        assert_eq!(ImportKind::UnityReplace.extensions(), &["unity3d"]);
-        assert_eq!(ImportKind::UnityAssetsReplace.extensions(), &["assets"]);
+        assert_eq!(ImportKind::Save.accept(), ".dat,.contraption,.xml");
+        assert_eq!(ImportKind::SaveXml.accept(), ".xml");
+        assert_eq!(ImportKind::UnityExtract.accept(), ".unity3d");
+        assert_eq!(ImportKind::UnityAssetsExtract.accept(), ".assets");
+        assert_eq!(ImportKind::UnityReplace.accept(), ".unity3d");
+        assert_eq!(ImportKind::UnityAssetsReplace.accept(), ".assets");
         assert_eq!(ImportKind::Level.accept(), ".bytes");
         assert_eq!(ImportKind::LevelText.accept(), ".yaml,.yml,.toml");
     }
@@ -1177,160 +1052,7 @@ fn invoke_tree_object_action(
     }
 }
 
-struct TreeSearchContext<'a> {
-    level: &'a LevelData,
-    query: &'a str,
-    group_label: &'a str,
-    terrain_label: &'a str,
-    prefab_label: &'a str,
-}
-
-impl TreeSearchContext<'_> {
-    fn object_matches(&self, object: &LevelObject, index: ObjectIndex) -> bool {
-        let (name, localized_kind, english_kind) = match object {
-            LevelObject::Parent(parent) => (parent.name.as_str(), self.group_label, "group"),
-            LevelObject::Prefab(prefab) if prefab.terrain_data.is_some() => {
-                (prefab.name.as_str(), self.terrain_label, "terrain")
-            }
-            LevelObject::Prefab(prefab) => (prefab.name.as_str(), self.prefab_label, "prefab"),
-        };
-
-        name.to_lowercase().contains(self.query)
-            || localized_kind.to_lowercase().contains(self.query)
-            || english_kind.contains(self.query)
-            || index.to_string().contains(self.query)
-            || format!("#{index}").contains(self.query)
-    }
-
-    fn collect(
-        &self,
-        index: ObjectIndex,
-        visible: &mut BTreeSet<ObjectIndex>,
-        visiting: &mut BTreeSet<ObjectIndex>,
-    ) -> bool {
-        if !visiting.insert(index) {
-            return false;
-        }
-        let Some(object) = self.level.objects.get(index) else {
-            visiting.remove(&index);
-            return false;
-        };
-
-        let mut matched = self.object_matches(object, index);
-        if let LevelObject::Parent(parent) = object {
-            for child in &parent.children {
-                matched |= self.collect(*child, visible, visiting);
-            }
-        }
-        visiting.remove(&index);
-        if matched {
-            visible.insert(index);
-        }
-        matched
-    }
-}
-
-fn object_tree_search_matches(
-    level: &LevelData,
-    query: &str,
-    group_label: &str,
-    terrain_label: &str,
-    prefab_label: &str,
-) -> BTreeSet<ObjectIndex> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return BTreeSet::new();
-    }
-
-    let context = TreeSearchContext {
-        level,
-        query: &query,
-        group_label,
-        terrain_label,
-        prefab_label,
-    };
-    let mut visible = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
-    for root in &level.roots {
-        context.collect(*root, &mut visible, &mut visiting);
-    }
-    visible
-}
-
-#[cfg(test)]
-mod tree_search_tests {
-    use super::object_tree_search_matches;
-    use badpiggies_editor_core::domain::types::{
-        DataType, LevelData, LevelObject, ParentObject, PrefabInstance, Vec3,
-    };
-    use std::collections::BTreeSet;
-
-    fn parent(name: &str, children: Vec<usize>) -> LevelObject {
-        LevelObject::Parent(ParentObject {
-            name: name.to_string(),
-            position: Vec3::default(),
-            children,
-            parent: None,
-        })
-    }
-
-    fn prefab(name: &str) -> LevelObject {
-        LevelObject::Prefab(PrefabInstance {
-            name: name.to_string(),
-            position: Vec3::default(),
-            prefab_index: 0,
-            rotation: Vec3::default(),
-            scale: Vec3 {
-                x: 1.0,
-                y: 1.0,
-                z: 1.0,
-            },
-            data_type: DataType::None,
-            terrain_data: None,
-            override_data: None,
-            parent: None,
-        })
-    }
-
-    fn sample_level() -> LevelData {
-        LevelData {
-            objects: vec![
-                parent("World", vec![1, 3]),
-                parent("Vehicles", vec![2]),
-                prefab("King Pig"),
-                prefab("Cake"),
-            ],
-            roots: vec![0],
-        }
-    }
-
-    #[test]
-    fn search_keeps_the_full_parent_path_to_matching_objects() {
-        let matches =
-            object_tree_search_matches(&sample_level(), "king", "Group", "Terrain", "Prefab");
-        assert_eq!(matches, BTreeSet::from([0, 1, 2]));
-    }
-
-    #[test]
-    fn search_matches_visible_kind_and_object_index_text() {
-        let level = sample_level();
-        assert_eq!(
-            object_tree_search_matches(&level, "PREFAB", "Group", "Terrain", "Prefab"),
-            BTreeSet::from([0, 1, 2, 3])
-        );
-        assert_eq!(
-            object_tree_search_matches(&level, "#3", "Group", "Terrain", "Prefab"),
-            BTreeSet::from([0, 3])
-        );
-    }
-
-    #[test]
-    fn matching_a_group_does_not_expand_unmatched_descendants() {
-        let matches =
-            object_tree_search_matches(&sample_level(), "vehicles", "Group", "Terrain", "Prefab");
-        assert_eq!(matches, BTreeSet::from([0, 1]));
-    }
-}
+use crate::editor_state::tree::object_tree_search_matches;
 
 #[component]
 fn ObjectTree() -> Element {
@@ -1828,7 +1550,7 @@ fn AddObjectVector(label: String, kind: &'static str) -> Element {
 
 #[component]
 fn PrefabProperties(index: usize, prefab: PrefabInstance) -> Element {
-    let state = consume_context::<Signal<EditorState>>();
+    let mut state = consume_context::<Signal<EditorState>>();
     let t = state.read().t();
     let is_goal = prefab.name.to_ascii_lowercase().starts_with("goalarea");
     let goal_animation = parse_goal_animation_state(
@@ -1879,7 +1601,7 @@ fn PrefabProperties(index: usize, prefab: PrefabInstance) -> Element {
                         SelectOption::new("idle", t.get("prop_goal_animation_idle")),
                         SelectOption::new("vanishing", t.get("prop_goal_animation_vanishing")),
                     ],
-                    onchange: move |value: String| update_goal_animation(state, index, &value),
+                    onchange: move |value: String| update_goal_animation(&mut state.write(), index, &value),
                 }
             }
         }
@@ -1894,7 +1616,7 @@ fn PrefabProperties(index: usize, prefab: PrefabInstance) -> Element {
 
 #[component]
 fn TerrainProperties(index: usize, terrain: TerrainData) -> Element {
-    let state = consume_context::<Signal<EditorState>>();
+    let mut state = consume_context::<Signal<EditorState>>();
     let t = state.read().t();
     let nodes = badpiggies_editor_core::domain::terrain_gen::extract_curve_nodes(&terrain);
     let closed = badpiggies_editor_core::domain::terrain_gen::is_closed_loop(&nodes);
@@ -1910,18 +1632,18 @@ fn TerrainProperties(index: usize, terrain: TerrainData) -> Element {
             }
             label { class: "property-toggle",
                 span { {t.get("prop_collider")} }
-                input { r#type: "checkbox", checked: terrain.has_collider, onchange: move |event| update_terrain_bool(state, index, "collider", event.checked()) }
+                input { r#type: "checkbox", checked: terrain.has_collider, onchange: move |event| update_terrain_bool(&mut state.write(), index, "collider", event.checked()) }
             }
             label { class: "property-toggle",
                 span { {t.get("prop_terrain_closed")} }
-                input { r#type: "checkbox", checked: closed, onchange: move |event| update_terrain_closed(state, index, event.checked()) }
+                input { r#type: "checkbox", checked: closed, onchange: move |event| update_terrain_closed(&mut state.write(), index, event.checked()) }
             }
             label { class: "property-field color-field",
                 span { {t.get("prop_fill_color")} }
                 div {
-                    input { r#type: "color", value: fill_color, oninput: move |event| update_terrain_color(state, index, &event.value()) }
+                    input { r#type: "color", value: fill_color, oninput: move |event| update_terrain_color(&mut state.write(), index, &event.value()) }
                     div { class: "terrain-alpha-slider", style: "--alpha-progress: {alpha_percent}%;",
-                        input { r#type: "range", min: "0", max: "1", step: "0.01", value: "{terrain.fill_color.a}", title: t.get("prop_alpha"), aria_label: t.get("prop_fill_opacity"), oninput: move |event| if let Ok(value) = event.value().parse() { update_terrain_alpha(state, index, value); } }
+                        input { r#type: "range", min: "0", max: "1", step: "0.01", value: "{terrain.fill_color.a}", title: t.get("prop_alpha"), aria_label: t.get("prop_fill_opacity"), oninput: move |event| if let Ok(value) = event.value().parse() { update_terrain_alpha(&mut state.write(), index, value); } }
                     }
                 }
             }
@@ -1947,11 +1669,11 @@ fn TerrainNumberField(
     value: f32,
     step: &'static str,
 ) -> Element {
-    let state = consume_context::<Signal<EditorState>>();
+    let mut state = consume_context::<Signal<EditorState>>();
     rsx! {
         label { class: "property-field",
             span { "{label}" }
-            input { r#type: "number", step, value: "{value}", oninput: move |event| if let Ok(value) = event.value().parse() { update_terrain_number(state, index, field, value); } }
+            input { r#type: "number", step, value: "{value}", oninput: move |event| if let Ok(value) = event.value().parse() { update_terrain_number(&mut state.write(), index, field, value); } }
         }
     }
 }
@@ -1964,18 +1686,18 @@ fn TerrainCurveField(
     field: &'static str,
     value: f32,
 ) -> Element {
-    let state = consume_context::<Signal<EditorState>>();
+    let mut state = consume_context::<Signal<EditorState>>();
     rsx! {
         label { class: "property-field compact",
             span { "{label}" }
-            input { r#type: "number", step: "0.01", value: "{value}", oninput: move |event| if let Ok(value) = event.value().parse() { update_curve_texture(state, index, texture_index, field, value); } }
+            input { r#type: "number", step: "0.01", value: "{value}", oninput: move |event| if let Ok(value) = event.value().parse() { update_curve_texture(&mut state.write(), index, texture_index, field, value); } }
         }
     }
 }
 
 #[component]
 fn OverrideProperties(index: usize, raw_text: String) -> Element {
-    let state = consume_context::<Signal<EditorState>>();
+    let mut state = consume_context::<Signal<EditorState>>();
     let t = state.read().t();
     let nodes = parse_override_text(&raw_text);
     rsx! {
@@ -1987,7 +1709,7 @@ fn OverrideProperties(index: usize, raw_text: String) -> Element {
                     for (node_index, node) in nodes.into_iter().enumerate() {
                         OverrideNodeEditor { object_index: index, path: vec![node_index], node }
                     }
-                    button { class: "override-add", onclick: move |_| add_override_root(state, index), {t.get("override_add_root")} }
+                    button { class: "override-add", onclick: move |_| add_override_root(&mut state.write(), index), {t.get("override_add_root")} }
                 }
             }
             details {
@@ -1996,7 +1718,7 @@ fn OverrideProperties(index: usize, raw_text: String) -> Element {
                     class: "override-raw-editor",
                     value: raw_text,
                     spellcheck: "false",
-                    oninput: move |event| update_override_raw(state, index, event.value()),
+                    oninput: move |event| update_override_raw(&mut state.write(), index, event.value()),
                 }
             }
         }
@@ -2005,7 +1727,7 @@ fn OverrideProperties(index: usize, raw_text: String) -> Element {
 
 #[component]
 fn OverrideNodeEditor(object_index: usize, path: Vec<usize>, node: OverrideNode) -> Element {
-    let state = consume_context::<Signal<EditorState>>();
+    let mut state = consume_context::<Signal<EditorState>>();
     let t = state.read().t();
     let has_children = !node.children.is_empty();
     rsx! {
@@ -2018,7 +1740,7 @@ fn OverrideNodeEditor(object_index: usize, path: Vec<usize>, node: OverrideNode)
                     onclick: move |event| event.stop_propagation(),
                     oninput: {
                         let path = path.clone();
-                        move |event| update_override_node(state, object_index, &path, Some(event.value()), None)
+                        move |event| update_override_node(&mut state.write(), object_index, &path, Some(event.value()), None)
                     }
                 }
                 if let Some(value) = node.value {
@@ -2028,7 +1750,7 @@ fn OverrideNodeEditor(object_index: usize, path: Vec<usize>, node: OverrideNode)
                         onclick: move |event| event.stop_propagation(),
                         oninput: {
                             let path = path.clone();
-                            move |event| update_override_node(state, object_index, &path, None, Some(event.value()))
+                            move |event| update_override_node(&mut state.write(), object_index, &path, None, Some(event.value()))
                         }
                     }
                 }
@@ -2036,7 +1758,7 @@ fn OverrideNodeEditor(object_index: usize, path: Vec<usize>, node: OverrideNode)
                     title: t.get("override_delete_field"),
                     onclick: {
                         let path = path.clone();
-                        move |event| { event.stop_propagation(); delete_override_node(state, object_index, &path); }
+                        move |event| { event.stop_propagation(); delete_override_node(&mut state.write(), object_index, &path); }
                     },
                     "×"
                 }
@@ -2048,7 +1770,7 @@ fn OverrideNodeEditor(object_index: usize, path: Vec<usize>, node: OverrideNode)
                     }
                 }
             }
-            button { class: "override-add", onclick: { let path = path.clone(); move |_| add_override_child(state, object_index, &path) }, {t.get("override_add_child")} }
+            button { class: "override-add", onclick: { let path = path.clone(); move |_| add_override_child(&mut state.write(), object_index, &path) }, {t.get("override_add_child")} }
         }
     }
 }
@@ -2104,287 +1826,22 @@ fn update_prefab_index(mut state: Signal<EditorState>, index: usize, value: i16)
 }
 
 fn update_data_type(mut state: Signal<EditorState>, index: usize, value: &str) {
-    let data_type = match value {
-        "terrain" => DataType::Terrain,
-        "overrides" => DataType::PrefabOverrides,
-        _ => DataType::None,
-    };
-    state.write().mutate_level(|level| {
-        let Some(LevelObject::Prefab(prefab)) = level.objects.get_mut(index) else {
-            return;
-        };
-        prefab.data_type = data_type;
-        match data_type {
-            DataType::None => {
-                prefab.terrain_data = None;
-                prefab.override_data = None;
-            }
-            DataType::Terrain => {
-                prefab
-                    .terrain_data
-                    .get_or_insert_with(|| Box::new(crate::editor_state::default_terrain_data()));
-                prefab.override_data = None;
-            }
-            DataType::PrefabOverrides => {
-                prefab.terrain_data = None;
-                prefab
-                    .override_data
-                    .get_or_insert_with(|| PrefabOverrideData {
-                        raw_text: format!("GameObject {}\n", prefab.name),
-                        raw_bytes: format!("GameObject {}\n", prefab.name).into_bytes(),
-                    });
-            }
-        }
-    });
-}
-
-fn update_goal_animation(mut state: Signal<EditorState>, index: usize, value: &str) {
-    let animation = if value == "vanishing" {
-        GoalAnimationState::Vanishing
-    } else {
-        GoalAnimationState::Idle
-    };
-    state.write().mutate_level(|level| {
-        let Some(LevelObject::Prefab(prefab)) = level.objects.get_mut(index) else {
-            return;
-        };
-        let overrides = prefab
-            .override_data
-            .get_or_insert_with(|| PrefabOverrideData {
-                raw_text: format!("GameObject {}\n", prefab.name),
-                raw_bytes: Vec::new(),
-            });
-        set_goal_animation_state(&mut overrides.raw_text, animation);
-        overrides.raw_bytes = overrides.raw_text.as_bytes().to_vec();
-        prefab.data_type = DataType::PrefabOverrides;
-        prefab.terrain_data = None;
-    });
-}
-
-fn mutate_terrain(
-    mut state: Signal<EditorState>,
-    index: usize,
-    update: impl FnOnce(&mut TerrainData),
-) {
-    state.write().mutate_level(|level| {
-        let Some(LevelObject::Prefab(prefab)) = level.objects.get_mut(index) else {
-            return;
-        };
-        if let Some(terrain) = prefab.terrain_data.as_mut() {
-            update(terrain);
-        }
-    });
-}
-
-fn update_terrain_bool(state: Signal<EditorState>, index: usize, field: &'static str, value: bool) {
-    mutate_terrain(state, index, |terrain| {
-        if field == "collider" {
-            terrain.has_collider = value;
-        }
-    });
-}
-
-fn update_terrain_closed(state: Signal<EditorState>, index: usize, closed: bool) {
-    mutate_terrain(state, index, |terrain| {
-        let mut nodes = badpiggies_editor_core::domain::terrain_gen::extract_curve_nodes(terrain);
-        let is_closed = badpiggies_editor_core::domain::terrain_gen::is_closed_loop(&nodes);
-        if closed && !is_closed && nodes.len() >= 2 {
-            nodes.push(nodes[0].clone());
-        } else if !closed && is_closed && nodes.len() >= 3 {
-            nodes.pop();
-        }
-        badpiggies_editor_core::domain::terrain_gen::regenerate_terrain(terrain, &nodes);
-    });
-}
-
-fn update_terrain_color(state: Signal<EditorState>, index: usize, value: &str) {
-    let Some(hex) = value.strip_prefix('#') else {
-        return;
-    };
-    let Ok(rgb) = u32::from_str_radix(hex, 16) else {
-        return;
-    };
-    mutate_terrain(state, index, |terrain| {
-        terrain.fill_color.r = ((rgb >> 16) & 0xff) as f32 / 255.0;
-        terrain.fill_color.g = ((rgb >> 8) & 0xff) as f32 / 255.0;
-        terrain.fill_color.b = (rgb & 0xff) as f32 / 255.0;
-    });
-}
-
-fn update_terrain_alpha(state: Signal<EditorState>, index: usize, value: f32) {
-    mutate_terrain(state, index, |terrain| {
-        terrain.fill_color.a = value.clamp(0.0, 1.0);
-    });
-}
-
-fn update_terrain_number(
-    state: Signal<EditorState>,
-    index: usize,
-    field: &'static str,
-    value: f32,
-) {
-    mutate_terrain(state, index, |terrain| match field {
-        "texture" => terrain.fill_texture_index = value.round() as i32,
-        "offset_x" => terrain.fill_texture_tile_offset_x = value,
-        _ => terrain.fill_texture_tile_offset_y = value,
-    });
-}
-
-fn update_curve_texture(
-    state: Signal<EditorState>,
-    index: usize,
-    texture_index: usize,
-    field: &'static str,
-    value: f32,
-) {
-    mutate_terrain(state, index, |terrain| {
-        let Some(texture) = terrain.curve_textures.get_mut(texture_index) else {
-            return;
-        };
-        if field == "width" {
-            texture.size.y = value.clamp(0.01, 5.0);
-            let nodes = badpiggies_editor_core::domain::terrain_gen::extract_curve_nodes(terrain);
-            badpiggies_editor_core::domain::terrain_gen::regenerate_terrain(terrain, &nodes);
-        } else {
-            texture.fade_threshold = value.clamp(0.0, 1.0);
-        }
-    });
-}
-
-fn update_override_raw(mut state: Signal<EditorState>, index: usize, raw_text: String) {
-    state.write().mutate_level(|level| {
-        let Some(LevelObject::Prefab(prefab)) = level.objects.get_mut(index) else {
-            return;
-        };
-        prefab.override_data = Some(PrefabOverrideData {
-            raw_bytes: raw_text.as_bytes().to_vec(),
-            raw_text,
-        });
-        prefab.data_type = DataType::PrefabOverrides;
-        prefab.terrain_data = None;
-    });
-}
-
-fn mutate_override_tree(
-    mut state: Signal<EditorState>,
-    index: usize,
-    update: impl FnOnce(&mut Vec<OverrideNode>),
-) {
-    state.write().mutate_level(|level| {
-        let Some(LevelObject::Prefab(prefab)) = level.objects.get_mut(index) else {
-            return;
-        };
-        let mut nodes = prefab
-            .override_data
-            .as_ref()
-            .map(|data| parse_override_text(&data.raw_text))
-            .unwrap_or_default();
-        update(&mut nodes);
-        let raw_text = serialize_override_tree(&nodes);
-        prefab.override_data = Some(PrefabOverrideData {
-            raw_bytes: raw_text.as_bytes().to_vec(),
-            raw_text,
-        });
-        prefab.data_type = DataType::PrefabOverrides;
-        prefab.terrain_data = None;
-    });
-}
-
-fn override_node_mut<'a>(
-    nodes: &'a mut [OverrideNode],
-    path: &[usize],
-) -> Option<&'a mut OverrideNode> {
-    let (first, rest) = path.split_first()?;
-    let node = nodes.get_mut(*first)?;
-    if rest.is_empty() {
-        Some(node)
-    } else {
-        override_node_mut(&mut node.children, rest)
-    }
-}
-
-fn override_children_mut<'a>(
-    nodes: &'a mut Vec<OverrideNode>,
-    parent_path: &[usize],
-) -> Option<&'a mut Vec<OverrideNode>> {
-    if parent_path.is_empty() {
-        Some(nodes)
-    } else {
-        Some(&mut override_node_mut(nodes, parent_path)?.children)
-    }
-}
-
-fn update_override_node(
-    state: Signal<EditorState>,
-    index: usize,
-    path: &[usize],
-    name: Option<String>,
-    value: Option<String>,
-) {
-    let path = path.to_vec();
-    mutate_override_tree(state, index, |nodes| {
-        if let Some(node) = override_node_mut(nodes, &path) {
-            if let Some(name) = name {
-                node.name = name;
-            }
-            if let Some(value) = value {
-                node.value = Some(value);
-            }
-        }
-    });
-}
-
-fn delete_override_node(state: Signal<EditorState>, index: usize, path: &[usize]) {
-    let mut parent = path.to_vec();
-    let Some(node_index) = parent.pop() else {
-        return;
-    };
-    mutate_override_tree(state, index, |nodes| {
-        if let Some(children) = override_children_mut(nodes, &parent)
-            && node_index < children.len()
-        {
-            children.remove(node_index);
-        }
-    });
-}
-
-fn add_override_root(state: Signal<EditorState>, index: usize) {
-    mutate_override_tree(state, index, |nodes| {
-        nodes.push(new_override_field());
-    });
-}
-
-fn add_override_child(state: Signal<EditorState>, index: usize, path: &[usize]) {
-    let path = path.to_vec();
-    mutate_override_tree(state, index, |nodes| {
-        if let Some(node) = override_node_mut(nodes, &path) {
-            node.children.push(new_override_field());
-        }
-    });
-}
-
-fn new_override_field() -> OverrideNode {
-    OverrideNode {
-        node_type: "String".to_string(),
-        name: "field".to_string(),
-        value: Some(String::new()),
-        children: Vec::new(),
-    }
+    state.write().update_data_type(index, value);
 }
 
 #[component]
 fn StatusBar() -> Element {
     let state = consume_context::<Signal<EditorState>>();
     let pointer_state = consume_context::<Signal<CanvasPointerState>>();
-    let (status, file_label, show_pointer) = {
+    let (status, file_label, camera_label) = {
         let state = state.read();
         (
             state.status_text(),
             state.active().status_bar_file_label(),
-            state.active().level.is_some() && !state.active().is_workspace_placeholder(),
+            state.camera_label(false),
         )
     };
-    let pointer_text = if show_pointer {
+    let pointer_text = if camera_label.is_some() {
         pointer_state
             .read()
             .world
@@ -2403,6 +1860,9 @@ fn StatusBar() -> Element {
                 }
             }
             span { class: "status-spacer" }
+            if let Some(camera) = camera_label {
+                span { class: "status-coordinates", "{camera}" }
+            }
             if let Some(file_label) = file_label {
                 span { class: "status-document", title: "{file_label}", "{file_label}" }
             }

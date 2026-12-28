@@ -497,7 +497,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::UnityFsBundle;
-    use unity_asset::environment::Environment;
+    use unity_asset_binary::AssetBundle;
 
     fn sample_bundle_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -525,17 +525,14 @@ mod tests {
         if !sample_bundle_path().is_file() {
             return;
         }
-        let mut environment = Environment::new();
-        environment
-            .load_file(sample_bundle_path())
+        let bundle = AssetBundle::from_bytes(std::fs::read(sample_bundle_path()).unwrap())
             .expect("load sample bundle with unity-asset");
-
-        let actual: BTreeSet<String> = environment
-            .bundle_container_entries(sample_bundle_path())
-            .expect("extract bundle container entries")
-            .into_iter()
+        let actual: BTreeSet<String> = (0..bundle.nodes().len())
+            .filter(|&i| bundle.node_is_serialized_file(i))
+            .filter_map(|i| bundle.serialized_file(i).unwrap().container().unwrap())
+            .flat_map(|container| container.entries)
             .map(|entry| {
-                PathBuf::from(entry.asset_path)
+                PathBuf::from(entry.path)
                     .file_name()
                     .expect("container file name")
                     .to_string_lossy()

@@ -1,15 +1,10 @@
-return (async function () {
-    const RENDERER_VERSION = "20260718-contraption-preview-3";
-    const DIOXUS_ASSET_ROOT = __BP_ASSET_ROOT__;
+function mountContraptionPreview(canvas, dispatch) {
+    const assets = window.bpRendererAssets;
     window.bpContraptionPreview?.destroy();
     window.bpEditorCanvas?.destroy();
 
     const send = (message) => {
-        try {
-            dioxus.send(message);
-        } catch (_) {
-            // The evaluator may be shutting down with its component.
-        }
+        if (!destroyed) dispatch(message);
     };
 
     let handle = null;
@@ -20,29 +15,6 @@ return (async function () {
     let resizeObserver = null;
     let disconnectObserver = null;
     let destroyed = false;
-    let resolvedAssetRoot = null;
-
-    function absoluteAsset(relative) {
-        const root = resolvedAssetRoot ??
-            new URL(DIOXUS_ASSET_ROOT, document.baseURI).href.replace(/\/$/, "");
-        return relative ? `${root}/${relative}` : root;
-    }
-
-    async function resolveAssetRoot() {
-        const root = new URL(DIOXUS_ASSET_ROOT, document.baseURI).href.replace(/\/$/, "");
-        if (root.endsWith("/assets/assets")) return root;
-        const bundledRoot = `${root}/assets`;
-        try {
-            const probe = await fetch(
-                `${bundledRoot}/renderer/pkg/badpiggies_editor_renderer.js?v=${RENDERER_VERSION}`,
-                { method: "HEAD", cache: "no-store" },
-            );
-            if (probe.ok || probe.status === 0) return bundledRoot;
-        } catch (_) {
-            // Native asset protocols use the direct root.
-        }
-        return root;
-    }
 
     function canvasSize(canvas) {
         const rect = canvas.getBoundingClientRect();
@@ -50,44 +22,6 @@ return (async function () {
             width: Math.max(1, Math.round(rect.width)),
             height: Math.max(1, Math.round(rect.height)),
         };
-    }
-
-    async function importRendererModule(moduleUrl) {
-        const cacheKey = `renderer:${moduleUrl}`;
-        window.bpRendererModulePromises ??= new Map();
-        if (window.bpRendererModulePromises.has(cacheKey)) {
-            return window.bpRendererModulePromises.get(cacheKey);
-        }
-        const promise = (async () => {
-            try {
-                return await import(moduleUrl);
-            } catch (directError) {
-                const response = await fetch(moduleUrl);
-                if (!response.ok && response.status !== 0) {
-                    throw new Error(`HTTP ${response.status} ${response.statusText}`);
-                }
-                const source = await response.text();
-                if (!source.trim()) {
-                    throw new Error("renderer module source is empty");
-                }
-                const blobUrl = URL.createObjectURL(new Blob(
-                    [`${source}\n//# sourceURL=${moduleUrl}`],
-                    { type: "text/javascript" },
-                ));
-                try {
-                    return await import(blobUrl);
-                } catch (fallbackError) {
-                    throw new Error(
-                        `Unable to load renderer module. Direct import: ${String(directError)}. ` +
-                        `Blob fallback: ${String(fallbackError)}`,
-                    );
-                } finally {
-                    URL.revokeObjectURL(blobUrl);
-                }
-            }
-        })();
-        window.bpRendererModulePromises.set(cacheKey, promise);
-        return promise;
     }
 
     function resolveDarkMode(theme) {
@@ -151,29 +85,25 @@ return (async function () {
     };
     window.bpContraptionPreview = runtime;
 
-    try {
-        currentCanvas = document.getElementById("contraption-preview-canvas");
+    async function start() {
+      try {
+        currentCanvas = canvas;
         if (!currentCanvas) throw new Error("preview canvas is unavailable");
         currentCanvas.classList.add("renderer-loading");
         disconnectObserver = new MutationObserver(() => {
             if (!currentCanvas?.isConnected) runtime.destroy();
         });
         disconnectObserver.observe(document.body, { childList: true, subtree: true });
-        resolvedAssetRoot = await resolveAssetRoot();
-
-        const moduleUrl = `${absoluteAsset("renderer/pkg/badpiggies_editor_renderer.js")}?v=${RENDERER_VERSION}`;
-        const wasmUrl = `${absoluteAsset("renderer/pkg/badpiggies_editor_renderer_bg.wasm")}?v=${RENDERER_VERSION}`;
-        const renderer = await importRendererModule(moduleUrl);
-        await renderer.default({ module_or_path: wasmUrl });
+        const renderer = await assets.load();
         if (destroyed) return;
 
-        handle = new renderer.RendererHandle();
-        await handle.start(currentCanvas, absoluteAsset("").replace(/\/$/, ""));
+        const starting = new renderer.RendererHandle();
+        await starting.start(currentCanvas, assets.root);
         if (destroyed) {
-            handle.destroy();
-            handle = null;
+            starting.destroy();
             return;
         }
+        handle = starting;
 
         const resize = () => {
             if (!handle) return;
@@ -189,9 +119,10 @@ return (async function () {
         currentCanvas.classList.remove("renderer-loading", "renderer-error");
         currentCanvas.classList.add("renderer-ready");
         send({ type: "ready" });
-    } catch (error) {
+      } catch (error) {
         reportError(error);
+      }
     }
-
-    await new Promise(() => {});
-})();
+    void start();
+    return runtime;
+}

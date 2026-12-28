@@ -136,10 +136,9 @@ impl LevelRenderer {
             return;
         }
 
-        if response.drag_started_by(crate::gpu2d::PointerButton::Primary)
-            && !is_shift
+        if !is_shift
             && !is_alt
-            && let Some(pointer) = response.interact_pointer_pos()
+            && let Some(pointer) = response.drag_start_pos(crate::gpu2d::PointerButton::Primary)
         {
             self.terrain_preset_drag_start =
                 Some(self.camera.screen_to_world(pointer, canvas_center));
@@ -184,15 +183,10 @@ impl LevelRenderer {
             self.draw_terrain_active = true;
         }
 
-        // Middle-mouse / shift+drag / alt+drag → pan
-        if response.dragged_by(crate::gpu2d::PointerButton::Middle)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary) && is_shift)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary) && is_alt)
-        {
-            let delta = response.drag_delta();
-            self.camera.center.x -= delta.x / self.camera.zoom;
-            self.camera.center.y += delta.y / self.camera.zoom;
-            self.panning = true;
+        if self.handle_pan(
+            response,
+            (is_shift || is_alt) && self.terrain_preset_drag_start.is_none(),
+        ) {
             return;
         }
 

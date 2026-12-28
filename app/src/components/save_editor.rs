@@ -6,37 +6,16 @@ use dioxus::prelude::*;
 
 use super::text_editor::RtonTextEditor;
 use crate::app_actions::files;
-#[cfg(target_arch = "wasm32")]
-use crate::app_view::APP_ASSETS;
 use crate::editor_state::{EditorState, SaveViewMode};
 use crate::platform::processing;
 
-#[cfg(target_arch = "wasm32")]
-const CONTRAPTION_PREVIEW_RUNTIME: &str = include_str!("../../assets/contraption_preview.js");
-#[cfg(not(target_arch = "wasm32"))]
-const CONTRAPTION_PREVIEW_RUNTIME: &str =
-    include_str!("../../assets/native_contraption_preview_host.js");
+const CONTRAPTION_PREVIEW_RUNTIME: &str = "window.mountContraptionPreview(document.getElementById('contraption-preview-canvas'), message => dioxus.send(message)); return new Promise(() => {});";
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ContraptionPreviewMessage {
     Ready,
-    #[cfg(not(target_arch = "wasm32"))]
-    Bounds {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        window_width: f32,
-        window_height: f32,
-    },
-    #[cfg(not(target_arch = "wasm32"))]
-    Appearance {
-        dark_mode: bool,
-    },
-    Error {
-        message: String,
-    },
+    Error { message: String },
 }
 
 #[component]
@@ -61,7 +40,7 @@ pub fn SaveEditor() -> Element {
     let entry_count = t.format("save_entry_count", &[("count", row_count.to_string())]);
     rsx! {
         section {
-            class: if view == SaveViewMode::Preview { "save-editor native-render-surface" } else { "save-editor" },
+            class: "save-editor",
             header { class: "save-editor-heading",
                 div {
                     strong { "{name}" }
@@ -85,7 +64,7 @@ pub fn SaveEditor() -> Element {
                     r#type: "search",
                     placeholder: t.get("save_filter_entries"),
                     value: filter.clone(),
-                    oninput: move |event| if let Some(save) = state.write().active_mut().save.as_mut() { save.filter = event.value(); },
+                    oninput: move |event| if let Some(save) = state.write().active_mut().save.as_mut() { save.set_filter(event.value()); },
                 }
                 span { class: "save-toolbar-spacer" }
                 button { disabled: data.is_none(), onclick: move |_| state.write().add_save_row(), {t.get("btn_add")} }
@@ -124,7 +103,7 @@ pub fn SaveEditor() -> Element {
                             }
                         }
                         if let Some(data) = data.clone() {
-                            SaveTable { data, selected: selected.clone(), filter: filter.clone() }
+                            SaveTable { data, selected: selected.clone() }
                         } else {
                             div { class: "save-empty", {t.get("save_fix_xml")} }
                         }
@@ -132,7 +111,7 @@ pub fn SaveEditor() -> Element {
                 },
                 SaveViewMode::Table => rsx! {
                     if let Some(data) = data.clone() {
-                        SaveTable { data, selected: selected.clone(), filter: filter.clone() }
+                        SaveTable { data, selected: selected.clone() }
                     } else {
                         div { class: "save-empty", {t.get("save_fix_xml")} }
                     }
@@ -157,20 +136,28 @@ fn ViewButton(label: String, mode: SaveViewMode, active: bool) -> Element {
 }
 
 #[component]
-fn SaveTable(data: SaveData, selected: BTreeSet<usize>, filter: String) -> Element {
+fn SaveTable(data: SaveData, selected: BTreeSet<usize>) -> Element {
     let mut state = consume_context::<Signal<EditorState>>();
     let t = state.read().t();
+    let visible: BTreeSet<_> = state
+        .read()
+        .active()
+        .save
+        .as_ref()
+        .map(|save| save.visible_rows(None).collect())
+        .unwrap_or_default();
+    let all = !visible.is_empty() && selected.len() == visible.len();
     rsx! {
         div { class: "save-table-wrap",
             table { class: "save-table",
                 match data {
                     SaveData::Progress(entries) => rsx! {
                         thead { tr { th {
-                            input { r#type: "checkbox", checked: !entries.is_empty() && selected.len() == entries.len(), onchange: move |event| if event.checked() { state.write().select_all_save(); } else { state.write().clear_selection(); } }
+                            input { r#type: "checkbox", checked: all, onchange: move |event| if event.checked() { state.write().select_all_save(); } else { state.write().clear_selection(); } }
                         } th { {t.get("save_col_type")} } th { {t.get("save_col_key")} } th { {t.get("save_col_value")} } } }
                         tbody {
                             for (index, entry) in entries.clone().into_iter().enumerate() {
-                                if entry.value_type.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) || entry.key.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) || entry.value.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) {
+                                if visible.contains(&index) {
                                   tr { class: if selected.contains(&index) { "selected" } else { "" },
                                     td { input { r#type: "checkbox", checked: selected.contains(&index), onchange: move |_| state.write().set_save_selection(index, true) } }
                                     td { input { value: entry.value_type, oninput: move |event| update_progress(state, index, 0, event.value()) } }
@@ -183,11 +170,11 @@ fn SaveTable(data: SaveData, selected: BTreeSet<usize>, filter: String) -> Eleme
                     },
                     SaveData::Achievements(entries) => rsx! {
                         thead { tr { th {
-                            input { r#type: "checkbox", checked: !entries.is_empty() && selected.len() == entries.len(), onchange: move |event| if event.checked() { state.write().select_all_save(); } else { state.write().clear_selection(); } }
+                            input { r#type: "checkbox", checked: all, onchange: move |event| if event.checked() { state.write().select_all_save(); } else { state.write().clear_selection(); } }
                         } th { "ID" } th { {t.get("save_col_progress")} } th { {t.get("save_col_completed")} } th { {t.get("save_col_synced")} } } }
                         tbody {
                             for (index, entry) in entries.clone().into_iter().enumerate() {
-                                if entry.id.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()) {
+                                if visible.contains(&index) {
                                   tr { class: if selected.contains(&index) { "selected" } else { "" },
                                     td { input { r#type: "checkbox", checked: selected.contains(&index), onchange: move |_| state.write().set_save_selection(index, true) } }
                                     td { input { value: entry.id, oninput: move |event| update_achievement_text(state, index, event.value()) } }
@@ -201,11 +188,11 @@ fn SaveTable(data: SaveData, selected: BTreeSet<usize>, filter: String) -> Eleme
                     },
                     SaveData::Contraption(parts) => rsx! {
                         thead { tr { th {
-                            input { r#type: "checkbox", checked: !parts.is_empty() && selected.len() == parts.len(), onchange: move |event| if event.checked() { state.write().select_all_save(); } else { state.write().clear_selection(); } }
+                            input { r#type: "checkbox", checked: all, onchange: move |event| if event.checked() { state.write().select_all_save(); } else { state.write().clear_selection(); } }
                         } th { "X" } th { "Y" } th { {t.get("save_col_part_type")} } th { {t.get("save_col_custom_idx")} } th { {t.get("save_col_rot")} } th { {t.get("save_col_flipped")} } } }
                         tbody {
                             for (index, part) in parts.clone().into_iter().enumerate() {
-                                if filter.is_empty() || part.part_type.to_string().contains(&filter) || part.custom_part_index.to_string().contains(&filter) {
+                                if visible.contains(&index) {
                                   tr { class: if selected.contains(&index) { "selected" } else { "" },
                                     td { input { r#type: "checkbox", checked: selected.contains(&index), onchange: move |_| state.write().set_save_selection(index, true) } }
                                     for (field, value) in [part.x, part.y, part.part_type, part.custom_part_index, part.rot].into_iter().enumerate() {
@@ -228,22 +215,13 @@ fn ContraptionPreview(
     parts: Vec<badpiggies_editor_core::io::save::parser::ContraptionPart>,
 ) -> Element {
     let mut state = consume_context::<Signal<EditorState>>();
-    #[cfg(not(target_arch = "wasm32"))]
-    let native_renderer =
-        consume_context::<crate::platform::native_renderer::NativeRendererContext>();
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut system_dark_mode = use_signal(|| true);
     let t = state.read().t();
     if parts.is_empty() {
         return rsx! { div { class: "save-empty", {t.get("save_contraption_empty")} } };
     }
     let preview_parts = parts.clone();
-    #[cfg(target_arch = "wasm32")]
     let start_preview = move |_| {
-        let asset_root = serde_json::to_string(&APP_ASSETS.to_string())
-            .unwrap_or_else(|_| "\"/assets\"".to_string());
-        let runtime = CONTRAPTION_PREVIEW_RUNTIME.replace("__BP_ASSET_ROOT__", &asset_root);
-        let mut evaluator = document::eval(&runtime);
+        let mut evaluator = document::eval(CONTRAPTION_PREVIEW_RUNTIME);
         spawn(async move {
             while let Ok(message) = evaluator.recv::<ContraptionPreviewMessage>().await {
                 match message {
@@ -254,54 +232,10 @@ fn ContraptionPreview(
                         log::error!("{message}");
                         state.write().active_mut().status = message;
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    ContraptionPreviewMessage::Bounds { .. }
-                    | ContraptionPreviewMessage::Appearance { .. } => {}
                 }
             }
         });
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let start_preview = {
-        let renderer = native_renderer.clone();
-        move |_| {
-            let mut evaluator = document::eval(CONTRAPTION_PREVIEW_RUNTIME);
-            let renderer = renderer.clone();
-            spawn(async move {
-                while let Ok(message) = evaluator.recv::<ContraptionPreviewMessage>().await {
-                    match message {
-                        ContraptionPreviewMessage::Ready => {
-                            log::info!("Native contraption preview host is ready");
-                        }
-                        ContraptionPreviewMessage::Bounds {
-                            x,
-                            y,
-                            width,
-                            height,
-                            window_width,
-                            window_height,
-                        } => renderer.set_viewport(
-                            x,
-                            y,
-                            width,
-                            height,
-                            window_width,
-                            window_height,
-                            0.0,
-                        ),
-                        ContraptionPreviewMessage::Appearance { dark_mode } => {
-                            system_dark_mode.set(dark_mode);
-                        }
-                        ContraptionPreviewMessage::Error { message } => {
-                            log::error!("{message}");
-                            state.write().active_mut().status = message;
-                        }
-                    }
-                }
-            });
-        }
-    };
-    #[cfg(target_arch = "wasm32")]
     use_effect(move || {
         let theme = state.read().theme.code();
         let parts_json = serde_json::to_string(&preview_parts).unwrap_or_else(|_| "[]".to_string());
@@ -313,35 +247,6 @@ fn ContraptionPreview(
             let _ = document::eval(&script).await;
         });
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let renderer = native_renderer.clone();
-        use_effect(move || {
-            let theme = state.read().theme.code();
-            let dark_mode = match theme {
-                "dark" => true,
-                "light" => false,
-                _ => *system_dark_mode.read(),
-            };
-            renderer.set_contraption_preview(
-                badpiggies_editor_renderer::ContraptionPreviewPayload {
-                    parts: preview_parts.clone(),
-                    dark_mode,
-                },
-            );
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut renderer = native_renderer.clone();
-        use_effect(move || {
-            for event in renderer.take_events() {
-                if matches!(event, badpiggies_editor_renderer::RendererEvent::Ready) {
-                    log::info!("Native contraption preview renderer is ready");
-                }
-            }
-        });
-    }
     rsx! {
         div { class: "contraption-preview-scroll",
             canvas {
@@ -362,7 +267,7 @@ fn save_len(data: &SaveData) -> usize {
 }
 
 fn update_save_xml(mut state: Signal<EditorState>, xml: String) {
-    let Some((tab_index, file_type)) = state.write().begin_save_xml_update(xml.clone()) else {
+    let Some((revision, file_type)) = state.write().begin_save_xml_update(xml.clone()) else {
         return;
     };
     spawn(async move {
@@ -375,9 +280,7 @@ fn update_save_xml(mut state: Signal<EditorState>, xml: String) {
             Ok(_) => Err(state.read().t().get("status_unexpected_worker_response")),
             Err(error) => Err(error),
         };
-        state
-            .write()
-            .finish_save_xml_update(tab_index, &xml, parsed);
+        state.write().finish_save_xml_update(revision, parsed);
     });
 }
 

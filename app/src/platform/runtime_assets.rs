@@ -3,12 +3,11 @@ use badpiggies_editor_core::data::runtime_assets::install_runtime_assets;
 pub const REQUIRED_RUNTIME_ASSETS: &[&str] = &[
     "data/Bad-Piggies-2.3.6-Unity-Windows.unitypackage",
     "ui/app-icon.png",
-    "locales/ar.ftl",
-    "locales/zh-CN.ftl",
-    "locales/en-US.ftl",
-    "locales/es-ES.ftl",
-    "locales/fr-FR.ftl",
-    "locales/ru-RU.ftl",
+    "locales/zh-CN.toml",
+    "locales/en.toml",
+    "locales/es-ES.toml",
+    "locales/fr-FR.toml",
+    "locales/ru-RU.toml",
     "shader/e2d__curve.wgsl",
     "shader/_custom__unlit_color_geometry__terrain_fill.wgsl",
     "shader/unlit__transparent_cutout__sprite.wgsl",
@@ -35,19 +34,21 @@ fn runtime_asset_candidates() -> Vec<std::path::PathBuf> {
     if let Some(configured) = std::env::var_os(RUNTIME_ASSETS_DIR_ENV) {
         candidates.push(std::path::PathBuf::from(configured));
     }
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        // NSH keeps the paths from nsh.json relative to its own assets root.
+        #[cfg(target_os = "macos")]
+        let resources = directory.parent().unwrap_or(directory).join("Resources");
+        #[cfg(not(target_os = "macos"))]
+        let resources = directory;
+        candidates.push(resources.join("nsh/assets/assets"));
+        candidates.push(directory.join("assets"));
+    }
     candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("app/assets"));
         candidates.push(cwd.join("assets"));
-    }
-    if let Ok(executable) = std::env::current_exe()
-        && let Some(directory) = executable.parent()
-    {
-        candidates.push(directory.join("assets"));
-        #[cfg(target_os = "macos")]
-        if let Some(contents) = directory.parent() {
-            candidates.push(contents.join("Resources/assets"));
-        }
     }
     candidates.dedup();
     candidates
@@ -105,8 +106,52 @@ pub fn preload_required_runtime_assets() -> Result<(), String> {
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    crate::i18n::locale::install(&assets)?;
     install_runtime_assets(assets);
     Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_runtime_asset(window: &web_sys::Window, url: &str) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    // A connection can be reset during either fetch or body transfer. Retry a
+    // transport failure once; a missing deployment asset is not transient.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let result = match JsFuture::from(window.fetch_with_str(url)).await {
+            Ok(response) => {
+                let response: web_sys::Response =
+                    response.dyn_into().map_err(|_| "invalid fetch response")?;
+                if !response.ok() {
+                    return Err(format!(
+                        "HTTP {} {}",
+                        response.status(),
+                        response.status_text()
+                    ));
+                }
+                JsFuture::from(
+                    response
+                        .array_buffer()
+                        .map_err(|_| "invalid response body")?,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(buffer) => return Ok(js_sys::Uint8Array::new(&buffer).to_vec()),
+            Err(_) if attempt == 1 => continue,
+            Err(e) => {
+                return Err(e
+                    .dyn_ref::<js_sys::Error>()
+                    .map(|e| String::from(e.message()))
+                    .unwrap_or_else(|| "network request failed".into()));
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -116,54 +161,39 @@ pub async fn preload_required_runtime_assets_with_progress<F>(
 where
     F: FnMut(usize, usize, &str),
 {
+    use futures_util::{StreamExt, stream};
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
     let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_string())?;
     let asset_root = crate::app_view::APP_ASSETS.to_string();
     let asset_root = asset_root.trim_end_matches('/');
-    let requests = REQUIRED_RUNTIME_ASSETS
-        .iter()
-        .map(|relative| {
-            let url = format!("{asset_root}/{relative}");
-            let request = window.fetch_with_str(&url);
-            (*relative, request)
+    let host = &window;
+    let mut requests = stream::iter(REQUIRED_RUNTIME_ASSETS.iter().copied())
+        .map(|relative| async move {
+            let bytes = fetch_runtime_asset(host, &format!("{asset_root}/{relative}")).await;
+            (relative, bytes)
         })
-        .collect::<Vec<_>>();
-    let mut assets = Vec::with_capacity(requests.len());
+        .buffer_unordered(4);
+    let total = REQUIRED_RUNTIME_ASSETS.len();
+    let mut assets = Vec::with_capacity(total);
     let mut failures = Vec::new();
-    let total = requests.len();
-    let mut loaded = 0usize;
-
-    on_progress(loaded, total, "");
-
-    for (relative, request) in requests {
-        on_progress(loaded, total, relative);
-        let result = async {
-            let response = JsFuture::from(request)
-                .await
-                .map_err(|error| format!("fetch failed: {error:?}"))?
-                .dyn_into::<web_sys::Response>()
-                .map_err(|_| "invalid fetch response".to_string())?;
-            if !response.ok() {
-                return Err(format!(
-                    "HTTP {} {}",
-                    response.status(),
-                    response.status_text()
-                ));
-            }
-            let buffer = JsFuture::from(response.array_buffer().map_err(|e| format!("{e:?}"))?)
-                .await
-                .map_err(|error| format!("body read failed: {error:?}"))?;
-            Ok(js_sys::Uint8Array::new(&buffer).to_vec())
-        }
-        .await;
-
+    let mut pending_locales = REQUIRED_RUNTIME_ASSETS
+        .iter()
+        .filter(|name| name.starts_with("locales/"))
+        .count();
+    on_progress(0, total, "");
+    while let Some((relative, result)) = requests.next().await {
         match result {
             Ok(bytes) => {
                 assets.push((relative.to_string(), bytes));
-                loaded += 1;
-                on_progress(loaded, total, "");
+                if relative.starts_with("locales/") {
+                    pending_locales -= 1;
+                    if pending_locales == 0 {
+                        crate::i18n::locale::install(&assets)?;
+                    }
+                }
+                on_progress(assets.len(), total, relative);
             }
             Err(error) => failures.push(format!("{relative}: {error}")),
         }
@@ -174,6 +204,31 @@ where
             "runtime asset preload failed:\n{}",
             failures.join("\n")
         ));
+    }
+    let document = window.document().ok_or("browser document is unavailable")?;
+    let head = document.head().ok_or("document head is unavailable")?;
+    for name in [
+        "canvas_touch_navigation.js",
+        "editor_canvas.js",
+        "contraption_preview.js",
+    ] {
+        let script: web_sys::HtmlScriptElement = document
+            .create_element("script")
+            .map_err(|e| format!("{e:?}"))?
+            .unchecked_into();
+        let loaded = js_sys::Promise::new(&mut |resolve, reject| {
+            script.set_onload(Some(&resolve));
+            script.set_onerror(Some(&reject));
+        });
+        script.set_src(&format!(
+            "{asset_root}/{name}?v={}",
+            env!("CARGO_PKG_VERSION")
+        ));
+        head.append_child(&script).map_err(|e| format!("{e:?}"))?;
+        let result = JsFuture::from(loaded).await;
+        script.set_onload(None);
+        script.set_onerror(None);
+        result.map_err(|_| format!("failed to load {asset_root}/{name}"))?;
     }
     install_runtime_assets(assets);
     Ok(())

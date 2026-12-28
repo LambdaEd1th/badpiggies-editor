@@ -1440,7 +1440,6 @@ fn paste_from_clipboard() {
     );
 }
 
-#[cfg(target_arch = "wasm32")]
 fn clipboard_event_text(event: &dioxus_html::ClipboardEvent) -> Option<String> {
     use wasm_bindgen::JsCast;
     let web_event = event.data.downcast::<web_sys::Event>()?;
@@ -1450,11 +1449,6 @@ fn clipboard_event_text(event: &dioxus_html::ClipboardEvent) -> Option<String> {
         .get_data("text/plain")
         .ok()
         .filter(|text| !text.is_empty())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn clipboard_event_text(_event: &dioxus_html::ClipboardEvent) -> Option<String> {
-    None
 }
 
 #[cfg(test)]

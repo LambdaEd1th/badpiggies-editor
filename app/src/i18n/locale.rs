@@ -1,229 +1,137 @@
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, OnceLock};
 
-use fluent_bundle::{FluentResource, concurrent::FluentBundle};
+use badpiggies_editor_core::renderer_protocol::ViewportLabels;
+use nsh_core::{i18n::Translations, platform::Locale};
 
-/// UI language resolved from runtime locale registry.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Language {
-    tag: &'static str,
+static CATALOG: OnceLock<Translations> = OnceLock::new();
+
+pub(crate) fn install(assets: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let mut languages = HashMap::new();
+    for (path, bytes) in assets {
+        let Some(tag) = path
+            .strip_prefix("locales/")
+            .and_then(|p| p.strip_suffix(".toml"))
+        else {
+            continue;
+        };
+        if Locale::parse(tag).is_none_or(|locale| locale.as_str() != tag) {
+            return Err(format!("{path}: invalid locale tag"));
+        }
+        let messages: HashMap<String, String> =
+            toml::from_slice(bytes).map_err(|e| format!("{path}: {e}"))?;
+        if messages
+            .get("locale_native_name")
+            .is_none_or(|s| s.is_empty())
+        {
+            return Err(format!("{path}: missing locale_native_name"));
+        }
+        languages.insert(tag.to_owned(), messages);
+    }
+    if !languages.contains_key("en") {
+        return Err("missing English fallback: locales/en.toml".into());
+    }
+    CATALOG.get_or_init(move || Translations::from_map(languages));
+    Ok(())
 }
 
-/// Runtime i18n bundle wrapping a Fluent resource.
+pub(crate) fn try_translations() -> Option<&'static Translations> {
+    CATALOG.get()
+}
+
+pub(crate) fn translations() -> &'static Translations {
+    try_translations().expect("translations must be installed during asset preload")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Language(usize);
+
+/// A locale-bound view of the NSH catalog, also usable outside a UI surface.
 pub struct I18n {
-    bundle: FluentBundle<FluentResource>,
+    locale: Locale,
+    display_name: String,
+    pub(crate) viewport: ViewportLabels,
 }
 
 impl I18n {
-    fn new(source: String, lang_tag: &'static str) -> Self {
-        let res = match FluentResource::try_new(source.to_owned()) {
-            Ok(resource) => resource,
-            Err((resource, errors)) => {
-                log::error!("FTL parse error for {lang_tag}: {errors:?}");
-                resource
-            }
-        };
-
-        let lid: unic_langid::LanguageIdentifier = match lang_tag.parse() {
-            Ok(lid) => lid,
-            Err(error) => {
-                log::error!("invalid language tag {lang_tag}: {error}");
-                return I18n {
-                    bundle: FluentBundle::new_concurrent(
-                        Vec::<unic_langid::LanguageIdentifier>::new(),
-                    ),
-                };
-            }
-        };
-
-        let mut bundle = FluentBundle::new_concurrent(vec![lid]);
-        if let Err(errors) = bundle.add_resource(res) {
-            log::error!("FTL add_resource error for {lang_tag}: {errors:?}");
-        }
-        I18n { bundle }
-    }
-
-    /// Look up a simple (no-argument) message by key.
     pub fn get(&self, key: &str) -> String {
-        let Some(msg) = self.bundle.get_message(key) else {
-            return format!("[missing: {key}]");
-        };
-        let Some(pattern) = msg.value() else {
-            return format!("[no-value: {key}]");
-        };
-        let mut errors = vec![];
-        self.bundle
-            .format_pattern(pattern, None, &mut errors)
-            .into_owned()
+        self.format(key, &[])
     }
 
-    /// Format a message with string arguments supplied by UI components.
     pub fn format(&self, key: &str, values: &[(&str, String)]) -> String {
-        use fluent_bundle::FluentArgs;
-        let mut args = FluentArgs::new();
-        for (name, value) in values {
-            args.set(*name, value.as_str());
-        }
-        self.format_with(key, &args)
+        translations().translate(self.locale.as_str(), key, values)
     }
 
-    /// Format the "loaded" status message with object / root counts.
     pub fn fmt_status_loaded(&self, obj_count: usize, root_count: usize) -> String {
-        use fluent_bundle::FluentArgs;
-        let mut args = FluentArgs::new();
-        args.set("obj_count", obj_count as i64);
-        args.set("root_count", root_count as i64);
-        self.format_with("status_loaded", &args)
-    }
-
-    fn format_with(&self, key: &str, args: &fluent_bundle::FluentArgs) -> String {
-        let Some(msg) = self.bundle.get_message(key) else {
-            return format!("[missing: {key}]");
-        };
-        let Some(pattern) = msg.value() else {
-            return format!("[no-value: {key}]");
-        };
-        let mut errors = vec![];
-        self.bundle
-            .format_pattern(pattern, Some(args), &mut errors)
-            .into_owned()
+        self.format(
+            "status_loaded",
+            &[
+                ("obj_count", obj_count.to_string()),
+                ("root_count", root_count.to_string()),
+            ],
+        )
     }
 }
 
-struct LocaleEntry {
-    lang: Language,
-    display_name: &'static str,
-    i18n: I18n,
-}
-
-static LOCALES: LazyLock<Vec<LocaleEntry>> = LazyLock::new(|| {
-    let mut entries = Vec::new();
-    let paths =
-        badpiggies_editor_core::data::runtime_assets::list_runtime_assets("locales/", ".ftl");
-
-    for path in paths {
-        let Some(file_name) = path.rsplit('/').next() else {
-            continue;
-        };
-        let Some(tag) = file_name.strip_suffix(".ftl") else {
-            continue;
-        };
-        if tag.is_empty() {
-            continue;
-        }
-
-        let source = badpiggies_editor_core::data::runtime_assets::read_runtime_asset_text(&path);
-        let leaked_tag: &'static str = Box::leak(tag.to_string().into_boxed_str());
-        let display = locale_display_name(leaked_tag, &source);
-
-        entries.push(LocaleEntry {
-            lang: Language { tag: leaked_tag },
-            display_name: display,
-            i18n: I18n::new(source, leaked_tag),
-        });
-    }
-
-    if entries.is_empty() {
-        panic!("No locale files found under runtime assets locales/*.ftl");
-    }
-
-    entries.sort_by(|a, b| a.lang.tag.cmp(b.lang.tag));
-    entries
-});
-
-static ALL_LANGUAGES: LazyLock<Vec<Language>> =
-    LazyLock::new(|| LOCALES.iter().map(|entry| entry.lang).collect());
-
-fn locale_display_name(tag: &'static str, source: &str) -> &'static str {
-    let name = source
-        .lines()
-        .find_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return None;
-            }
-
-            let (key, value) = trimmed.split_once('=')?;
-            (key.trim() == "locale_native_name").then(|| value.trim().to_string())
-        })
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| tag.to_string());
-
-    Box::leak(name.into_boxed_str())
-}
-
-fn locale_entry(lang: Language) -> Option<&'static LocaleEntry> {
-    LOCALES.iter().find(|entry| entry.lang == lang)
-}
-
-fn english_language() -> Language {
-    LOCALES
+static LOCALES: LazyLock<Vec<I18n>> = LazyLock::new(|| {
+    let catalog = translations();
+    catalog
+        .locales()
         .iter()
-        .find(|entry| entry.lang.tag.eq_ignore_ascii_case("en-US"))
-        .map(|entry| entry.lang)
-        .or_else(|| {
-            LOCALES
-                .iter()
-                .find(|entry| entry.lang.tag.eq_ignore_ascii_case("en"))
-                .map(|entry| entry.lang)
+        .map(|tag| {
+            let get = |key| catalog.translate(tag, key, &[]);
+            I18n {
+                locale: Locale::parse(tag).expect("validated at preload"),
+                display_name: get("locale_native_name"),
+                viewport: ViewportLabels {
+                    ground: get("menu_physics_ground"),
+                    camera_limits: get("prop_camera_limits"),
+                    build_view_bounds: get("prop_build_view_bounds"),
+                    goal_area_view: get("prop_goal_area_view"),
+                },
+            }
         })
-        .unwrap_or_else(|| LOCALES[0].lang)
-}
+        .collect()
+});
 
 impl Language {
     pub fn i18n(self) -> &'static I18n {
-        locale_entry(self)
-            .map(|entry| &entry.i18n)
-            .unwrap_or_else(|| {
-                &locale_entry(english_language())
-                    .expect("missing locale")
-                    .i18n
-            })
+        &LOCALES[self.0]
     }
 
-    /// Native name shown in the language picker (always in its own language).
     pub fn display_name(self) -> &'static str {
-        locale_entry(self)
-            .map(|entry| entry.display_name)
-            .unwrap_or(self.tag)
+        &self.i18n().display_name
     }
 
-    /// All available languages, in menu order.
+    pub fn locale(self) -> Locale {
+        self.i18n().locale
+    }
+
     pub fn all() -> &'static [Language] {
-        ALL_LANGUAGES.as_slice()
+        static ALL: LazyLock<Vec<Language>> =
+            LazyLock::new(|| (0..LOCALES.len()).map(Language).collect());
+        &ALL
     }
 
-    /// Detect language from the OS locale, falling back to English.
+    pub fn from_preferred(tags: impl IntoIterator<Item = Locale>) -> Self {
+        let locales = Self::all();
+        for tag in tags {
+            if let Some(lang) = locales.iter().find(|l| l.locale() == tag).or_else(|| {
+                locales
+                    .iter()
+                    .find(|l| l.locale().language() == tag.language())
+            }) {
+                return *lang;
+            }
+        }
+        *locales
+            .iter()
+            .find(|l| l.locale().as_str() == "en")
+            .expect("validated at preload")
+    }
+
     pub fn from_system() -> Self {
-        let tag = sys_locale::get_locale().unwrap_or_default();
-        if tag.is_empty() {
-            return english_language();
-        }
-
-        if let Some(found) = LOCALES
-            .iter()
-            .find(|entry| entry.lang.tag.eq_ignore_ascii_case(&tag))
-            .map(|entry| entry.lang)
-        {
-            return found;
-        }
-
-        let primary = tag.split('-').next().unwrap_or_default();
-        if let Some(found) = LOCALES
-            .iter()
-            .find(|entry| {
-                entry.lang.tag.eq_ignore_ascii_case(primary)
-                    || entry
-                        .lang
-                        .tag
-                        .to_ascii_lowercase()
-                        .starts_with(&(primary.to_ascii_lowercase() + "-"))
-            })
-            .map(|entry| entry.lang)
-        {
-            return found;
-        }
-
-        english_language()
+        Self::from_preferred(sys_locale::get_locales().filter_map(|s| Locale::parse(&s)))
     }
 }
 
@@ -245,29 +153,20 @@ mod tests {
         project_root().join("src")
     }
 
-    fn parse_ftl_keys(path: &Path) -> BTreeSet<String> {
-        let source = fs::read_to_string(path)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        source
-            .lines()
-            .filter_map(|line| {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    return None;
-                }
+    fn dictionary(path: &Path) -> std::collections::BTreeMap<String, String> {
+        toml::from_slice(&fs::read(path).unwrap())
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
 
-                let (key, _) = line.split_once('=')?;
-                let key = key.trim();
-                (!key.is_empty()).then(|| key.to_string())
-            })
-            .collect()
+    fn locale_keys(path: &Path) -> BTreeSet<String> {
+        dictionary(path).into_keys().collect()
     }
 
     fn locale_files() -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(locale_dir())
             .expect("failed to read locale dir")
             .map(|entry| entry.expect("failed to read locale dir entry").path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "ftl"))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
             .collect();
         files.sort();
         files
@@ -334,11 +233,11 @@ mod tests {
     #[test]
     fn locale_key_sets_match_english_baseline() {
         let locale_files = locale_files();
-        let english_path = locale_dir().join("en-US.ftl");
-        let english_keys = parse_ftl_keys(&english_path);
+        let english_path = locale_dir().join("en.toml");
+        let english_keys = locale_keys(&english_path);
 
         for path in locale_files {
-            let keys = parse_ftl_keys(&path);
+            let keys = locale_keys(&path);
             assert_eq!(
                 keys,
                 english_keys,
@@ -349,19 +248,70 @@ mod tests {
     }
 
     #[test]
-    fn locale_resources_parse_without_errors() {
+    fn placeholders_match_english_and_are_substituted_by_nsh() {
+        fn names(s: &str) -> BTreeSet<&str> {
+            s.split("%{")
+                .skip(1)
+                .map(|s| s.split_once('}').expect("closed placeholder").0)
+                .collect()
+        }
+        let english = dictionary(&locale_dir().join("en.toml"));
         for path in locale_files() {
-            let source = fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-            if let Err((_, errors)) = fluent_bundle::FluentResource::try_new(source) {
-                panic!("FTL parse errors in {}: {errors:?}", path.display());
+            let dict = dictionary(&path);
+            let tag = path.file_stem().unwrap().to_str().unwrap();
+            let ns = nsh_core::i18n::Translations::from_map(
+                [(tag.to_owned(), dict.clone().into_iter().collect())].into(),
+            );
+            for (key, pattern) in dict {
+                let params = names(&pattern);
+                assert_eq!(params, names(&english[&key]), "{tag}.{key}");
+                let args: Vec<_> = params.iter().map(|name| (*name, "42".into())).collect();
+                let rendered = ns.translate(tag, &key, &args);
+                assert!(!rendered.contains("%{"), "{tag}.{key}: {rendered}");
+                if !args.is_empty() {
+                    assert!(rendered.contains("42"), "{tag}.{key}");
+                }
             }
         }
     }
 
     #[test]
+    fn regional_language_selection_and_english_fallback() {
+        use super::*;
+        let assets: Vec<_> = locale_files()
+            .iter()
+            .map(|path| {
+                (
+                    format!("locales/{}", path.file_name().unwrap().to_str().unwrap()),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        install(&assets).unwrap();
+        let french = Language::from_preferred([Locale::parse("fr_CA").unwrap()]);
+        assert_eq!(french.locale().as_str(), "fr-FR");
+        let next = Language::from_preferred([
+            Locale::parse("ar-EG").unwrap(),
+            Locale::parse("es-MX").unwrap(),
+        ]);
+        assert_eq!(next.locale().as_str(), "es-ES");
+        let english = Language::from_preferred([Locale::parse("ar").unwrap()]);
+        assert_eq!(english.locale().as_str(), "en");
+        assert_eq!(
+            translations().translate("ja-JP", "hud_zoom", &[]),
+            english.i18n().get("hud_zoom")
+        );
+        let zh = Language::from_preferred([Locale::parse("zh-Hans-CN").unwrap()]);
+        assert_eq!(zh.i18n().get("hud_zoom"), "缩放");
+        assert_eq!(
+            zh.i18n().fmt_status_loaded(43, 15),
+            "已加载: 43 个对象, 15 个根节点"
+        );
+    }
+
+    #[test]
     fn literal_ui_locale_references_exist() {
-        let english_keys = parse_ftl_keys(&locale_dir().join("en-US.ftl"));
+        let english_keys = locale_keys(&locale_dir().join("en.toml"));
         let missing = referenced_literal_locale_keys()
             .difference(&english_keys)
             .cloned()
@@ -371,8 +321,8 @@ mod tests {
 
     #[test]
     fn dioxus_ui_uses_core_localized_labels() {
-        let english_path = locale_dir().join("en-US.ftl");
-        let keys = parse_ftl_keys(&english_path);
+        let english_path = locale_dir().join("en.toml");
+        let keys = locale_keys(&english_path);
         let used_keys = used_locale_keys(&keys);
         for required in [
             "menu_file",

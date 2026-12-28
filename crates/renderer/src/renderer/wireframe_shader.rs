@@ -37,7 +37,7 @@ pub struct WireframeGpuMesh {
 
 fn triangle_line_indices(triangle_indices: &[u32], vertex_count: usize) -> Vec<u32> {
     let mut line_indices = Vec::with_capacity(triangle_indices.len() * 2);
-    for triangle in triangle_indices.chunks_exact(3) {
+    for triangle in triangle_indices.as_chunks::<3>().0 {
         if triangle.iter().any(|&index| index as usize >= vertex_count) {
             continue;
         }

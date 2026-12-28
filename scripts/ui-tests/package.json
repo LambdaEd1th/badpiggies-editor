@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "scripts": { "test": "node --test log-host.test.mjs && node compare.cjs" },
+  "devDependencies": {
+    "playwright-core": "1.66.1",
+    "pngjs": "7.0.0"
+  }
+}

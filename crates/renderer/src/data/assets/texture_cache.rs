@@ -7,7 +7,9 @@ use super::read_pathname;
 /// Build an `crate::gpu2d::ColorImage` with gamma-space premultiplied alpha.
 fn color_image_premultiplied(size: [usize; 2], rgba: &[u8]) -> crate::gpu2d::ColorImage {
     let pixels = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let (r, g, b, a) = (p[0], p[1], p[2], p[3]);
             if a == 255 {
@@ -28,7 +30,9 @@ fn color_image_premultiplied(size: [usize; 2], rgba: &[u8]) -> crate::gpu2d::Col
 
 fn color_image_from_premultiplied_rgba(size: [usize; 2], rgba: &[u8]) -> crate::gpu2d::ColorImage {
     let pixels = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| crate::gpu2d::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
         .collect();
     crate::gpu2d::ColorImage::new(size, pixels)

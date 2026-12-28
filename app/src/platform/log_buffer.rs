@@ -1,3 +1,4 @@
+//! Console capture for the standalone Dioxus reference (no NSH player).
 use log::{LevelFilter, Log, Metadata, Record};
 use std::sync::Mutex;
 
@@ -44,15 +45,13 @@ impl Log for BufferLogger {
     }
 }
 
-/// Initialise the buffer logger, wrapping `inner` (e.g. env_logger).
-/// Call once at startup.
-pub fn init(inner: Box<dyn Log>, max_level: LevelFilter) {
+fn init(inner: Box<dyn Log>, max_level: LevelFilter) {
     let logger = BufferLogger {
         inner,
         level: max_level,
     };
-    log::set_max_level(max_level);
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
+        log::set_max_level(max_level);
         log::info!("Application log capture initialized");
     } else {
         push_line(

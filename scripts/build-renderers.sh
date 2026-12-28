@@ -13,11 +13,12 @@ build_native() {
 build_web() {
   local crate="$repo_root/crates/renderer"
   local asset_root="$repo_root/app/assets/renderer"
+  source "$repo_root/scripts/toolchain.sh"
 
   rm -rf "$asset_root/threaded"
-  wasm-pack build "$crate" \
+  "$WASM_PACK" build "$crate" \
     --target web \
-    --release \
+    --profile wasm-release --no-opt \
     --out-dir "$asset_root/pkg" \
     --out-name badpiggies_editor_renderer
   rm -f "$asset_root/pkg/.gitignore"

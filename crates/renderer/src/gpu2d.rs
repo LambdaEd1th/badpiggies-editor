@@ -737,6 +737,7 @@ impl Context {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels: Vec<u8> = image
             .pixels
@@ -1104,7 +1105,7 @@ impl InputState {
 pub struct Response {
     pub rect: Rect,
     pub pointer_pos: Option<Pos2>,
-    pub hovered: bool,
+    pub hover_pos: Option<Pos2>,
     pub drag_delta: Vec2,
     pub buttons_down: HashSet<PointerButton>,
     pub buttons_pressed: HashSet<PointerButton>,
@@ -1118,13 +1119,13 @@ pub struct Response {
 
 impl Response {
     pub const fn hover_pos(&self) -> Option<Pos2> {
-        if self.hovered { self.pointer_pos } else { None }
+        self.hover_pos
     }
     pub const fn interact_pointer_pos(&self) -> Option<Pos2> {
         self.pointer_pos
     }
     pub const fn hovered(&self) -> bool {
-        self.hovered
+        self.hover_pos.is_some()
     }
     pub fn clicked(&self) -> bool {
         self.buttons_clicked.contains(&PointerButton::Primary)
@@ -1141,6 +1142,10 @@ impl Response {
     pub fn drag_started_by(&self, button: PointerButton) -> bool {
         self.buttons_pressed.contains(&button)
     }
+    pub fn drag_start_pos(&self, button: PointerButton) -> Option<Pos2> {
+        self.press_origin(button)
+            .filter(|_| self.drag_started_by(button))
+    }
     pub fn drag_stopped_by(&self, button: PointerButton) -> bool {
         self.buttons_released.contains(&button)
     }
@@ -1148,9 +1153,7 @@ impl Response {
         self.buttons_cancelled.contains(&button)
     }
     pub fn drag_completed_by(&self, button: PointerButton) -> bool {
-        self.buttons_pressed.contains(&button)
-            && self.buttons_released.contains(&button)
-            && self.drag_delta.length_sq() > 36.0
+        self.drag_stopped_by(button) && !self.buttons_clicked.contains(&button)
     }
     pub fn press_origin(&self, button: PointerButton) -> Option<Pos2> {
         self.press_origins.get(&button).copied()

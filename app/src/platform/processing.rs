@@ -23,7 +23,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{MessageEvent, Worker, WorkerOptions, WorkerType};
 
 #[cfg(target_arch = "wasm32")]
-const PROCESSING_WORKER_VERSION: &str = "20260722-pages-path-1";
+const PROCESSING_WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_arch = "wasm32")]
 struct PendingRequest {

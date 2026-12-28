@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde_yaml::{Mapping, Value};
+use yaml_serde::{Mapping, Value};
 
 use crate::data::assets;
 use crate::data::unity_anim::HermiteKey;
@@ -307,7 +307,7 @@ fn parse_prefab(text: &str) -> ParsedParticlePrefab {
         };
 
         let body = lines.collect::<Vec<_>>().join("\n");
-        let Ok(value) = serde_yaml::from_str::<Value>(&body) else {
+        let Ok(value) = yaml_serde::from_str::<Value>(&body) else {
             continue;
         };
         let Some((kind, fields)) = doc_root_mapping(&value) else {

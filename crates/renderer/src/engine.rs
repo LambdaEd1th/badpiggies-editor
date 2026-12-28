@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::contraption_preview::{ContraptionPreview, ContraptionPreviewPayload};
 use crate::gpu2d::{self, Key, PointerButton};
-use crate::i18n::locale;
 use crate::renderer::{
     BoundsEditTarget, CanvasContextAction, CursorMode, LevelRenderer, NodeEditAction,
     PreviewPlaybackState, TerrainDrawMode, TerrainPresetShape,
 };
+use badpiggies_editor_core::renderer_protocol::ViewportLabels;
 
 #[derive(Deserialize)]
 pub struct ScenePayload {
@@ -23,6 +23,7 @@ pub struct ScenePayload {
 
 #[derive(Deserialize)]
 pub struct ViewPayload {
+    pub labels: ViewportLabels,
     #[serde(default)]
     pub selected: Vec<ObjectIndex>,
     #[serde(default = "default_true")]
@@ -128,6 +129,7 @@ pub enum RendererEvent {
         x: f32,
         y: f32,
         zoom: f32,
+        theme: Option<&'static str>,
     },
     PointerWorld {
         x: Option<f32>,
@@ -151,6 +153,7 @@ pub enum RendererEvent {
 }
 
 pub(crate) struct RendererApp {
+    labels: ViewportLabels,
     renderer: LevelRenderer,
     contraption_preview: Option<ContraptionPreview>,
     level_key: Option<(String, u64)>,
@@ -159,7 +162,7 @@ pub(crate) struct RendererApp {
     cursor_mode: CursorMode,
     has_clipboard: bool,
     camera_command: u64,
-    last_emitted_camera: (f32, f32, f32),
+    last_emitted_camera: Option<(f32, f32, f32, Option<&'static str>)>,
     last_emitted_pointer_world: Option<(i64, i64)>,
     events: Vec<RendererEvent>,
 }
@@ -171,9 +174,9 @@ impl RendererApp {
         format: wgpu::TextureFormat,
     ) -> Self {
         let renderer = LevelRenderer::new(device, queue, format);
-        let camera = &renderer.camera;
         Self {
-            last_emitted_camera: (camera.center.x, camera.center.y, camera.zoom),
+            labels: ViewportLabels::default(),
+            last_emitted_camera: None,
             renderer,
             contraption_preview: None,
             level_key: None,
@@ -214,6 +217,7 @@ impl RendererApp {
     }
 
     pub(crate) fn apply_view(&mut self, view: ViewPayload) {
+        self.labels = view.labels;
         self.selected = view.selected.into_iter().collect();
         self.renderer.show_grid = view.grid;
         self.renderer.show_bg = view.background;
@@ -327,16 +331,24 @@ impl RendererApp {
 
     fn emit_camera_if_changed(&mut self) {
         let camera = &self.renderer.camera;
-        let next = (camera.center.x, camera.center.y, camera.zoom);
-        if (next.0 - self.last_emitted_camera.0).abs() > 0.0001
-            || (next.1 - self.last_emitted_camera.1).abs() > 0.0001
-            || (next.2 - self.last_emitted_camera.2).abs() > 0.0001
-        {
-            self.last_emitted_camera = next;
+        let next = (
+            camera.center.x,
+            camera.center.y,
+            camera.zoom,
+            self.renderer.bg_theme,
+        );
+        if self.last_emitted_camera.is_none_or(|last| {
+            (next.0 - last.0).abs() > 0.0001
+                || (next.1 - last.1).abs() > 0.0001
+                || (next.2 - last.2).abs() > 0.0001
+                || next.3 != last.3
+        }) {
+            self.last_emitted_camera = Some(next);
             self.events.push(RendererEvent::Camera {
                 x: next.0,
                 y: next.1,
                 zoom: next.2,
+                theme: next.3,
             });
         }
     }
@@ -534,7 +546,7 @@ impl RendererApp {
                 ui,
                 &self.selected,
                 self.cursor_mode,
-                locale::english(),
+                &self.labels,
                 self.has_clipboard,
             );
             self.emit_renderer_results();
@@ -566,6 +578,7 @@ fn context_event(
 #[derive(Default)]
 pub(crate) struct RawInput {
     pointer_pos: Option<gpu2d::Pos2>,
+    release_pos: Option<gpu2d::Pos2>,
     hovered: bool,
     drag_delta: gpu2d::Vec2,
     buttons_down: HashSet<PointerButton>,
@@ -573,6 +586,7 @@ pub(crate) struct RawInput {
     buttons_released: HashSet<PointerButton>,
     buttons_cancelled: HashSet<PointerButton>,
     buttons_clicked: HashSet<PointerButton>,
+    click_candidates: HashSet<PointerButton>,
     press_origins: HashMap<PointerButton, gpu2d::Pos2>,
     double_clicked: bool,
     scroll: gpu2d::Vec2,
@@ -598,11 +612,29 @@ impl RawInput {
         source: &str,
     ) {
         let position = gpu2d::pos2(x, y);
-        if kind == "move"
-            && !self.buttons_down.is_empty()
+        let button = match button {
+            0 => Some(PointerButton::Primary),
+            1 => Some(PointerButton::Middle),
+            2 => Some(PointerButton::Secondary),
+            _ => None,
+        };
+        // A release can carry the final motion even without a preceding move.
+        if !self.buttons_down.is_empty()
+            && (kind == "move"
+                || (kind == "up" && button.is_some_and(|b| self.buttons_down.contains(&b))))
             && let Some(previous) = self.pointer_pos
         {
-            self.drag_delta += position - previous;
+            let secondary = PointerButton::Secondary;
+            let pending_menu = self.click_candidates.contains(&secondary);
+            self.click_candidates
+                .retain(|b| (position - self.press_origins[b]).length_sq() <= 36.0);
+            // A small right-click wobble must not pan under the menu. Once it
+            // becomes a drag, include the distance travelled inside the slop.
+            if !pending_menu {
+                self.drag_delta += position - previous;
+            } else if !self.click_candidates.contains(&secondary) {
+                self.drag_delta += position - self.press_origins[&secondary];
+            }
         }
         self.pointer_pos = Some(position);
         self.modifiers = gpu2d::Modifiers {
@@ -616,12 +648,6 @@ impl RawInput {
             "pen" => gpu2d::PointerSource::Pen,
             _ => gpu2d::PointerSource::Mouse,
         };
-        let button = match button {
-            0 => Some(PointerButton::Primary),
-            1 => Some(PointerButton::Middle),
-            2 => Some(PointerButton::Secondary),
-            _ => None,
-        };
         match (kind, button) {
             ("enter", _) | ("move", _) => self.hovered = true,
             ("leave", _) => self.hovered = false,
@@ -629,23 +655,22 @@ impl RawInput {
                 self.hovered = true;
                 self.buttons_down.insert(button);
                 self.buttons_pressed.insert(button);
+                self.click_candidates.insert(button);
                 self.press_origins.insert(button, position);
                 if button == PointerButton::Primary && detail >= 2 {
                     self.double_clicked = true;
                 }
             }
-            ("up", Some(button)) => {
-                self.buttons_down.remove(&button);
+            ("up", Some(button)) if self.buttons_down.remove(&button) => {
+                self.release_pos = Some(position);
                 self.buttons_released.insert(button);
-                if self.press_origins.get(&button).is_some_and(|origin| {
-                    let delta = position - *origin;
-                    delta.length_sq() <= 36.0
-                }) {
+                if self.click_candidates.remove(&button) {
                     self.buttons_clicked.insert(button);
                 }
             }
             ("cancel", Some(button)) => {
                 self.buttons_down.remove(&button);
+                self.click_candidates.remove(&button);
                 self.buttons_cancelled.insert(button);
                 self.press_origins.remove(&button);
             }
@@ -728,8 +753,14 @@ impl RawInput {
         }
         let response = gpu2d::Response {
             rect,
-            pointer_pos,
-            hovered: self.hovered && pointer_pos.is_some(),
+            // Capture survives the edge of the canvas. A subsequent hover in
+            // this frame must not move a just-released object.
+            pointer_pos: self.release_pos.take().or(if self.buttons_down.is_empty() {
+                pointer_pos
+            } else {
+                self.pointer_pos
+            }),
+            hover_pos: pointer_pos.filter(|_| self.hovered),
             drag_delta: self.drag_delta,
             buttons_down: self.buttons_down.clone(),
             buttons_pressed: std::mem::take(&mut self.buttons_pressed),
@@ -749,7 +780,69 @@ impl RawInput {
 #[cfg(test)]
 mod raw_input_tests {
     use super::RawInput;
-    use crate::gpu2d::{PointerButton, PointerSource};
+    use crate::gpu2d::{PointerButton, PointerSource, pos2, vec2};
+
+    #[test]
+    fn captured_drag_keeps_release_outside_and_separates_later_hover() {
+        let mut input = RawInput::default();
+        let primary = PointerButton::Primary;
+        input.pointer_event(
+            "down", 300., 120., 0, 1, false, false, false, false, "mouse",
+        );
+        let _ = input.frame(320, 240, 0.016);
+        input.pointer_event(
+            "move", 330., 110., -1, 0, false, false, false, false, "mouse",
+        );
+        let (_, moving) = input.frame(320, 240, 0.016);
+        assert_eq!(moving.interact_pointer_pos(), Some(pos2(330., 110.)));
+        assert!(!moving.hovered());
+        assert_eq!(moving.drag_delta(), vec2(30., -10.));
+
+        input.pointer_event("up", 350., 105., 0, 0, false, false, false, false, "mouse");
+        input.pointer_event("move", 90., 80., -1, 0, false, false, false, false, "mouse");
+        let (_, released) = input.frame(320, 240, 0.016);
+        assert_eq!(released.interact_pointer_pos(), Some(pos2(350., 105.)));
+        assert_eq!(released.hover_pos(), Some(pos2(90., 80.)));
+        assert_eq!(released.drag_delta(), vec2(20., -5.));
+        assert!(released.drag_completed_by(primary));
+        assert!(!released.dragged_by(primary));
+
+        let (_, idle) = input.frame(320, 240, 0.016);
+        assert_eq!(idle.interact_pointer_pos(), idle.hover_pos());
+        assert_eq!(idle.drag_delta(), vec2(0., 0.));
+        assert!(!idle.drag_stopped_by(primary));
+    }
+
+    #[test]
+    fn right_drag_defers_pan_until_it_rules_out_a_context_click() {
+        let mut input = RawInput::default();
+        for end in [13., 45.] {
+            input.pointer_event("down", 10., 40., 2, 1, false, false, false, false, "mouse");
+            input.pointer_event("move", 13., 40., -1, 0, false, false, false, false, "mouse");
+            assert_eq!(input.frame(320, 240, 0.016).1.drag_delta(), vec2(0., 0.));
+            input.pointer_event("up", end, 40., 2, 1, false, false, false, false, "mouse");
+            let (_, response) = input.frame(320, 240, 0.016);
+            assert_eq!(response.secondary_clicked(), end == 13.);
+            assert_eq!(
+                response.drag_completed_by(PointerButton::Secondary),
+                end == 45.
+            );
+            assert_eq!(response.drag_delta().x, if end == 13. { 0. } else { 35. });
+        }
+    }
+
+    #[test]
+    fn returning_to_the_press_after_a_drag_is_not_a_click() {
+        let mut input = RawInput::default();
+        input.pointer_event("down", 10., 40., 0, 1, false, false, false, false, "mouse");
+        input.pointer_event("move", 70., 40., -1, 0, false, false, false, false, "mouse");
+        let _ = input.frame(320, 240, 0.016);
+        input.pointer_event("up", 10., 40., 0, 0, false, false, false, false, "mouse");
+        let (_, released) = input.frame(320, 240, 0.016);
+        assert!(released.drag_completed_by(PointerButton::Primary));
+        assert_eq!(released.drag_delta(), vec2(-60., 0.));
+        assert!(!released.clicked());
+    }
 
     #[test]
     fn touch_transforms_keep_order_until_the_next_frame() {

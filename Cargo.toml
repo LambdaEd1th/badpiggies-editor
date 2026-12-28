@@ -2,7 +2,6 @@
 members = [
     "app",
     "crates/core",
-    "crates/native-window",
     "crates/renderer",
     "crates/worker",
 ]
@@ -23,3 +22,9 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# wasm-bindgen consumes custom sections after linking; strip the final bundle,
+# not its input module.
+[profile.wasm-release]
+inherits = "release"
+strip = "none"

@@ -1,6 +1,8 @@
 const ready = (async () => {
-    const runtime = await import("./pkg/badpiggies_editor_worker.js");
-    await runtime.default();
+    const runtime = await import(`./pkg/badpiggies_editor_worker.js${self.location.search}`);
+    await runtime.default({
+        module_or_path: `./pkg/badpiggies_editor_worker_bg.wasm${self.location.search}`,
+    });
     return runtime;
 })();
 

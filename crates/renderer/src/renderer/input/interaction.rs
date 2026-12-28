@@ -145,7 +145,7 @@ impl LevelRenderer {
                 self.handle_draw_terrain_mode(ui, response, canvas_center, rect, is_shift, is_alt);
             }
             CursorMode::Pan => {
-                self.handle_pan_mode(response, is_shift, is_alt);
+                self.handle_pan(response, true);
             }
         }
 
@@ -172,12 +172,9 @@ impl LevelRenderer {
             .and_then(|pointer| self.rotation_handle_hit(pointer, canvas_center, selected));
 
         // Start drag on primary press (without shift/alt)
-        if response.drag_started_by(crate::gpu2d::PointerButton::Primary)
-            && !is_shift
+        if !is_shift
             && !is_alt
-            && let Some(pointer) = response
-                .press_origin(crate::gpu2d::PointerButton::Primary)
-                .or_else(|| response.interact_pointer_pos())
+            && let Some(pointer) = response.drag_start_pos(crate::gpu2d::PointerButton::Primary)
         {
             let world = self.camera.screen_to_world(pointer, canvas_center);
             let scale_handle = self.scale_handle_hit(pointer, canvas_center, selected);
@@ -239,7 +236,7 @@ impl LevelRenderer {
                 }
             }
             // Check if we're starting a terrain node drag
-            else if let Some((obj_idx, node_idx)) = self.hovered_terrain_node {
+            else if let Some((obj_idx, node_idx)) = self.terrain_node_hit(world, selected) {
                 // Find the world offset of this terrain
                 let (tdx, tdy) = self.terrain_drag_offset(obj_idx);
                 if let Some(td) = self.terrain_data.iter().find(|t| t.object_index == obj_idx) {
@@ -281,28 +278,11 @@ impl LevelRenderer {
             }
         }
 
-        // Handle pan (middle mouse / shift+drag / alt+drag / primary on empty space)
-        if response.dragged_by(crate::gpu2d::PointerButton::Middle)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary) && is_shift)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary) && is_alt)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary)
-                && !is_shift
-                && !is_alt
-                && self.dragging.is_none()
-                && self.node_dragging.is_none())
-            || (response.drag_completed_by(crate::gpu2d::PointerButton::Primary)
-                && !is_shift
-                && !is_alt
-                && self.dragging.is_none()
-                && self.node_dragging.is_none())
-        {
-            let delta = response.drag_delta();
-            self.camera.center.x -= delta.x / self.camera.zoom;
-            self.camera.center.y += delta.y / self.camera.zoom;
-            self.panning = true;
-        } else if self.dragging.is_none() && self.node_dragging.is_none() {
-            self.panning = false;
-        }
+        // A primary drag that started on an object or node belongs to that target.
+        self.handle_pan(
+            response,
+            self.dragging.is_none() && self.node_dragging.is_none(),
+        );
 
         // Update sprite position during object drag
         if let Some(ref drag) = self.dragging
@@ -618,23 +598,17 @@ impl LevelRenderer {
         is_shift: bool,
         is_alt: bool,
     ) {
-        // Middle-mouse / shift / alt drag → pan (same as other modes)
-        if response.dragged_by(crate::gpu2d::PointerButton::Middle)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary) && is_shift)
-            || (response.dragged_by(crate::gpu2d::PointerButton::Primary) && is_alt)
-        {
-            let delta = response.drag_delta();
-            self.camera.center.x -= delta.x / self.camera.zoom;
-            self.camera.center.y += delta.y / self.camera.zoom;
-            self.panning = true;
+        if self.handle_pan(
+            response,
+            (is_shift || is_alt) && self.box_select_start.is_none(),
+        ) {
             return;
         }
 
         // Start box selection on primary press
-        if response.drag_started_by(crate::gpu2d::PointerButton::Primary)
-            && !is_shift
+        if !is_shift
             && !is_alt
-            && let Some(pointer) = response.interact_pointer_pos()
+            && let Some(pointer) = response.drag_start_pos(crate::gpu2d::PointerButton::Primary)
         {
             self.box_select_start = Some(pointer);
         }

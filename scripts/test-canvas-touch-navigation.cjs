@@ -40,8 +40,8 @@ function createHarness(touchEventMode = false) {
             return id;
         },
         cancelTimeout: (id) => timers.delete(id),
-        forwardPointer: (kind, event, coalesce = false) => {
-            forwarded.push({ kind, pointerType: event.pointerType, coalesce });
+        forwardPointer: (kind, event, coalesce = false, button = event.button) => {
+            forwarded.push({ kind, button, pointerType: event.pointerType, coalesce });
         },
     });
 
@@ -52,6 +52,7 @@ function createHarness(touchEventMode = false) {
         emit(name, options) {
             let prevented = false;
             const event = {
+                target: canvas,
                 pointerType: "touch",
                 pointerId: 1,
                 clientX: 0,
@@ -274,12 +275,43 @@ const compactPointers = (messages) => messages
     harness.emit("pointerdown", { pointerType: "mouse" });
     harness.emit("pointermove", { pointerType: "mouse" });
     harness.emit("pointerup", { pointerType: "mouse" });
+    harness.emit("lostpointercapture", { pointerType: "mouse", button: -1 });
     assert.deepEqual(harness.forwarded, [
-        { kind: "down", pointerType: "mouse", coalesce: false },
-        { kind: "move", pointerType: "mouse", coalesce: true },
-        { kind: "up", pointerType: "mouse", coalesce: false },
+        { kind: "down", button: 0, pointerType: "mouse", coalesce: false },
+        { kind: "move", button: 0, pointerType: "mouse", coalesce: true },
+        { kind: "up", button: 0, pointerType: "mouse", coalesce: false },
     ]);
     assert.deepEqual(harness.messages, []);
+    harness.cleanup();
+}
+
+{
+    const harness = createHarness();
+    assert.equal(harness.emit("keydown", { code: "Space" }), true);
+    harness.emit("pointerdown", { pointerType: "mouse" });
+    harness.emit("keyup", { code: "Space" });
+    harness.emit("pointerup", { pointerType: "mouse" });
+    harness.emit("keydown", { code: "Space" });
+    harness.emit("blur", {});
+    harness.emit("pointerdown", { pointerType: "mouse" });
+    harness.emit("pointerup", { pointerType: "mouse" });
+    assert.deepEqual(harness.forwarded.map(e => e.button), [1, 1, 0, 0]);
+    harness.cleanup();
+}
+
+for (const [pointerType, button, interrupt] of [
+    ["mouse", 1, "lostpointercapture"],
+    ["pen", 0, "pointercancel"],
+]) {
+    const harness = createHarness();
+    harness.emit("pointerdown", { pointerType, button });
+    harness.emit(interrupt, { pointerType, button: -1 });
+    harness.emit("lostpointercapture", { pointerType, button: -1 });
+    harness.emit("pointerup", { pointerType, button });
+    assert.deepEqual(harness.forwarded, [
+        { kind: "down", pointerType, button, coalesce: false },
+        { kind: "cancel", pointerType, button, coalesce: false },
+    ]);
     harness.cleanup();
 }
 

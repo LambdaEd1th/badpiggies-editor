@@ -105,7 +105,7 @@ pub(in crate::renderer) fn goal_flag_local_bounds() -> (f32, f32, f32, f32) {
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
 
-    for pair in GOAL_FLAG_POS.chunks_exact(2) {
+    for pair in GOAL_FLAG_POS.as_chunks::<2>().0 {
         let x = pair[0];
         let y = pair[1];
         min_x = min_x.min(x);

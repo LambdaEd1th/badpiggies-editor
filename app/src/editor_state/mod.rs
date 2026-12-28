@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod canvas_message;
+
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::locale::Language;
@@ -18,6 +21,7 @@ use badpiggies_editor_core::io::save::parser::{
     AchievementEntry, ContraptionPart, ProgressEntry, SaveData, serialize_save_data,
 };
 use badpiggies_editor_core::io::unity3d::Unity3dTextAssetEntry;
+use badpiggies_editor_core::worker_protocol::WorkerRequest;
 
 const UNDO_LIMIT: usize = 100;
 
@@ -69,13 +73,72 @@ pub struct SaveDocument {
 }
 
 impl SaveDocument {
-    pub fn len(&self) -> usize {
+    pub(crate) fn export_name(&self, name: &str, raw_xml: bool) -> (String, &'static str) {
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        if raw_xml {
+            return (format!("{stem}.xml"), "xml");
+        }
+        let (extension, default) = match self.file_type {
+            SaveFileType::Progress => ("dat", "Progress"),
+            SaveFileType::Achievements => ("xml", "Achievements"),
+            SaveFileType::Contraption => ("contraption", "Contraption"),
+        };
+        let suggested = format!("{stem}.{extension}");
+        // Reopening a game save dispatches by file name, not just its extension.
+        if !stem.is_empty() && SaveFileType::detect(&suggested) == Some(self.file_type) {
+            (suggested, extension)
+        } else {
+            (format!("{default}.{extension}"), extension)
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
         match self.data.as_ref() {
             Some(SaveData::Progress(entries)) => entries.len(),
             Some(SaveData::Contraption(parts)) => parts.len(),
             Some(SaveData::Achievements(entries)) => entries.len(),
             None => 0,
         }
+    }
+
+    pub(crate) fn visible_rows(&self, editing: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        let query = self.filter.to_lowercase();
+        (0..self.len()).filter(move |&i| {
+            if query.is_empty() || editing == Some(i) {
+                return true;
+            }
+            let contains = |text: &str| text.to_lowercase().contains(&query);
+            match self.data.as_ref() {
+                Some(SaveData::Progress(rows)) => {
+                    let row = &rows[i];
+                    contains(&row.value_type) || contains(&row.key) || contains(&row.value)
+                }
+                Some(SaveData::Achievements(rows)) => contains(&rows[i].id),
+                Some(SaveData::Contraption(rows)) => {
+                    rows[i].part_type.to_string().contains(&query)
+                        || rows[i].custom_part_index.to_string().contains(&query)
+                }
+                None => false,
+            }
+        })
+    }
+
+    fn retain_visible_selection(&mut self) {
+        if !self.selected.is_empty() && !self.filter.is_empty() {
+            self.selected = self
+                .visible_rows(None)
+                .filter(|i| self.selected.contains(i))
+                .collect();
+        }
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        self.retain_visible_selection();
+    }
+
+    fn parsing(&self) -> bool {
+        self.data.is_none() && self.parse_error.is_none()
     }
 
     fn sync_xml(&mut self) {
@@ -99,6 +162,10 @@ impl SaveDocument {
         self.data = snapshot.data;
         self.parse_error = snapshot.parse_error;
         self.selected = snapshot.selected;
+        self.retain_visible_selection();
+        if self.data.is_none() && self.view == SaveViewMode::Preview {
+            self.view = SaveViewMode::Xml;
+        }
     }
 
     fn push_undo(&mut self) {
@@ -124,6 +191,18 @@ pub struct Tab {
 }
 
 impl Tab {
+    // Async results must identify the exact document version even if tabs
+    // move, close, or reopen with the same file name while a worker runs.
+    fn next_revision() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.revision = Self::next_revision();
+    }
     fn empty(index: usize) -> Self {
         Self {
             level: Some(LevelData::default()),
@@ -132,7 +211,7 @@ impl Tab {
             selected: BTreeSet::new(),
             status: String::new(),
             dirty: false,
-            revision: 1,
+            revision: Tab::next_revision(),
             workspace_placeholder: false,
             history: History::default(),
         }
@@ -191,11 +270,12 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CameraState {
     pub x: f32,
     pub y: f32,
     pub zoom: f32,
+    pub theme: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -208,6 +288,7 @@ pub struct Clipboard {
     subtrees: Vec<Vec<LevelObject>>,
 }
 
+#[derive(Clone)]
 pub struct EditorState {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -260,6 +341,7 @@ pub enum UnityAssetSource {
     SerializedFile,
 }
 
+#[derive(Clone)]
 pub struct UnityBundleDocument {
     pub name: String,
     pub bytes: Vec<u8>,
@@ -434,11 +516,17 @@ pub enum Modal {
 
 impl Default for EditorState {
     fn default() -> Self {
+        Self::new(Language::from_system())
+    }
+}
+
+impl EditorState {
+    pub(crate) fn new(language: Language) -> Self {
         Self {
             tabs: vec![Tab::workspace_placeholder()],
             active_tab: 0,
-            language: Language::from_system(),
-            theme: crate::platform::read_theme_preference(),
+            language,
+            theme: ThemePreference::System,
             show_tree: true,
             show_properties: true,
             show_grid: true,
@@ -462,9 +550,8 @@ impl Default for EditorState {
             mobile_panel: None,
             modal: None,
             camera: CameraState {
-                x: 0.0,
-                y: 0.0,
                 zoom: 40.0,
+                ..Default::default()
             },
             clipboard: None,
             camera_command: 0,
@@ -481,6 +568,40 @@ impl Default for EditorState {
 }
 
 impl EditorState {
+    pub fn update_data_type(&mut self, index: usize, value: &str) {
+        let data_type = match value {
+            "terrain" => DataType::Terrain,
+            "overrides" => DataType::PrefabOverrides,
+            _ => DataType::None,
+        };
+        self.mutate_level(|level| {
+            let Some(LevelObject::Prefab(prefab)) = level.objects.get_mut(index) else {
+                return;
+            };
+            prefab.data_type = data_type;
+            match data_type {
+                DataType::None => {
+                    prefab.terrain_data = None;
+                    prefab.override_data = None;
+                }
+                DataType::Terrain => {
+                    prefab.terrain_data.get_or_insert_with(|| {
+                        Box::new(crate::editor_state::default_terrain_data())
+                    });
+                    prefab.override_data = None;
+                }
+                DataType::PrefabOverrides => {
+                    prefab.terrain_data = None;
+                    prefab
+                        .override_data
+                        .get_or_insert_with(|| PrefabOverrideData {
+                            raw_text: format!("GameObject {}\n", prefab.name),
+                            raw_bytes: format!("GameObject {}\n", prefab.name).into_bytes(),
+                        });
+                }
+            }
+        });
+    }
     pub fn active(&self) -> &Tab {
         &self.tabs[self.active_tab]
     }
@@ -570,7 +691,7 @@ impl EditorState {
             selected: BTreeSet::new(),
             status: String::new(),
             dirty: false,
-            revision: 1,
+            revision: Tab::next_revision(),
             workspace_placeholder: false,
             history: History::default(),
         };
@@ -602,7 +723,11 @@ impl EditorState {
                 file_type,
                 data,
                 selected: BTreeSet::new(),
-                view: SaveViewMode::Table,
+                view: if parse_error.is_some() {
+                    SaveViewMode::Xml
+                } else {
+                    SaveViewMode::Table
+                },
                 parse_error,
                 filter: String::new(),
                 history: SaveHistory::default(),
@@ -611,7 +736,7 @@ impl EditorState {
             selected: BTreeSet::new(),
             status: String::new(),
             dirty: false,
-            revision: 1,
+            revision: Tab::next_revision(),
             workspace_placeholder: false,
             history: History::default(),
         };
@@ -626,6 +751,32 @@ impl EditorState {
             .max()
             .unwrap_or(0)
             + 1
+    }
+
+    pub(crate) fn take_unity_extraction(&mut self) -> Option<WorkerRequest> {
+        let bundle = self.unity_bundle.as_ref()?;
+        if bundle.mode != UnityBundleMode::ExtractLevels || bundle.selected.is_empty() {
+            return None;
+        }
+        let entries = bundle
+            .selected
+            .iter()
+            .map(|&index| bundle.entries.get(index).cloned())
+            .collect::<Option<Vec<_>>>()?;
+        let bundle = self.unity_bundle.take()?;
+        self.modal = None;
+        Some(match bundle.source {
+            UnityAssetSource::Bundle => WorkerRequest::ReadUnityTextAssets {
+                bundle_name: bundle.name,
+                bytes: bundle.bytes,
+                entries,
+            },
+            UnityAssetSource::SerializedFile => WorkerRequest::ReadUnitySerializedFileLevels {
+                asset_name: bundle.name,
+                bytes: bundle.bytes,
+                entries,
+            },
+        })
     }
 
     fn open_tab(&mut self, tab: Tab) {
@@ -668,8 +819,7 @@ impl EditorState {
             update(level);
         }
         let tab = self.active_mut();
-        tab.dirty = true;
-        tab.revision = tab.revision.wrapping_add(1);
+        tab.mark_changed();
     }
 
     pub fn undo(&mut self) {
@@ -689,8 +839,7 @@ impl EditorState {
         }
         tab.level = Some(snapshot.level);
         tab.selected = snapshot.selected;
-        tab.dirty = true;
-        tab.revision = tab.revision.wrapping_add(1);
+        tab.mark_changed();
     }
 
     pub fn redo(&mut self) {
@@ -710,21 +859,20 @@ impl EditorState {
         }
         tab.level = Some(snapshot.level);
         tab.selected = snapshot.selected;
-        tab.dirty = true;
-        tab.revision = tab.revision.wrapping_add(1);
+        tab.mark_changed();
     }
 
     pub fn can_undo(&self) -> bool {
         self.active().save.as_ref().map_or_else(
             || !self.active().history.undo.is_empty(),
-            |save| !save.history.undo.is_empty(),
+            |save| !save.parsing() && !save.history.undo.is_empty(),
         )
     }
 
     pub fn can_redo(&self) -> bool {
         self.active().save.as_ref().map_or_else(
             || !self.active().history.redo.is_empty(),
-            |save| !save.history.redo.is_empty(),
+            |save| !save.parsing() && !save.history.redo.is_empty(),
         )
     }
 
@@ -733,13 +881,16 @@ impl EditorState {
         let Some(save) = tab.save.as_mut() else {
             return;
         };
+        if save.parsing() {
+            return;
+        }
         let Some(snapshot) = save.history.undo.pop() else {
             return;
         };
         let current = save.snapshot();
         save.history.redo.push(current);
         save.restore(snapshot);
-        tab.dirty = true;
+        tab.mark_changed();
     }
 
     fn redo_save(&mut self) {
@@ -747,13 +898,16 @@ impl EditorState {
         let Some(save) = tab.save.as_mut() else {
             return;
         };
+        if save.parsing() {
+            return;
+        }
         let Some(snapshot) = save.history.redo.pop() else {
             return;
         };
         let current = save.snapshot();
         save.history.undo.push(current);
         save.restore(snapshot);
-        tab.dirty = true;
+        tab.mark_changed();
     }
 
     pub fn mutate_save(&mut self, update: impl FnOnce(&mut SaveData)) {
@@ -769,66 +923,74 @@ impl EditorState {
             update(data);
         }
         save.sync_xml();
-        tab.dirty = true;
+        save.retain_visible_selection();
+        tab.mark_changed();
     }
 
     #[cfg(test)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn set_save_xml(&mut self, xml: String) {
-        let tab = self.active_mut();
-        let Some(save) = tab.save.as_mut() else {
-            return;
-        };
-        if save.xml == xml {
-            return;
+        if let Some((revision, file_type)) = self.begin_save_xml_update(xml.clone()) {
+            let parsed = parse_save_data(&file_type, xml.as_bytes()).map_err(|e| e.to_string());
+            self.finish_save_xml_update(revision, parsed);
         }
-        save.push_undo();
-        save.xml = xml;
-        match parse_save_data(&save.file_type, save.xml.as_bytes()) {
-            Ok(data) => {
-                save.data = Some(data);
-                save.parse_error = None;
-            }
-            Err(error) => save.parse_error = Some(error.to_string()),
-        }
-        tab.dirty = true;
     }
 
-    pub fn begin_save_xml_update(&mut self, xml: String) -> Option<(usize, SaveFileType)> {
-        let tab_index = self.active_tab;
+    pub fn begin_save_xml_update(&mut self, xml: String) -> Option<(u64, SaveFileType)> {
         let tab = self.active_mut();
         let save = tab.save.as_mut()?;
         if save.xml == xml {
             return None;
         }
-        save.push_undo();
+        // An in-flight version has no matching row data and cannot be
+        // restored from history. Coalesce edits until the worker replies.
+        if !save.parsing() {
+            save.push_undo();
+        }
         save.xml = xml;
-        save.parse_error = Some("Parsing XML...".to_string());
-        tab.dirty = true;
-        Some((tab_index, save.file_type))
+        save.data = None;
+        save.selected.clear();
+        save.parse_error = None;
+        let file_type = save.file_type;
+        tab.mark_changed();
+        Some((tab.revision, file_type))
     }
 
-    pub fn finish_save_xml_update(
-        &mut self,
-        tab_index: usize,
-        xml: &str,
-        parsed: Result<SaveData, String>,
-    ) {
-        let Some(tab) = self.tabs.get_mut(tab_index) else {
+    pub fn finish_save_xml_update(&mut self, revision: u64, parsed: Result<SaveData, String>) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.revision == revision) else {
             return;
         };
         let Some(save) = tab.save.as_mut() else {
             return;
         };
-        if save.xml != xml {
-            return;
-        }
         match parsed {
             Ok(data) => {
                 save.data = Some(data);
                 save.parse_error = None;
             }
             Err(error) => save.parse_error = Some(error),
+        }
+    }
+
+    pub fn finish_export(&mut self, revision: Option<u64>, result: Result<(), String>) {
+        let exported = self.t().get("status_exported");
+        let tab = match revision {
+            Some(id) => {
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.revision == id) else {
+                    return;
+                };
+                tab
+            }
+            None => self.active_mut(),
+        };
+        match result {
+            Ok(()) => {
+                if revision.is_some() {
+                    tab.dirty = false;
+                }
+                tab.status = exported;
+            }
+            Err(error) => tab.status = error,
         }
     }
 
@@ -850,7 +1012,7 @@ impl EditorState {
         let Some(save) = self.active_mut().save.as_mut() else {
             return;
         };
-        save.selected = (0..save.len()).collect();
+        save.selected = save.visible_rows(None).collect();
     }
 
     pub fn delete_selected_save(&mut self) {
@@ -1149,12 +1311,15 @@ impl EditorState {
     }
 
     pub fn add_parent(&mut self) {
+        let name = self.add_object.name.trim();
+        let name = if name.is_empty() { "Group" } else { name }.to_owned();
+        let position = self.add_object.position;
         let mut new_index = None;
         self.mutate_level(|level| {
             let index = level.objects.len();
             level.objects.push(LevelObject::Parent(ParentObject {
-                name: "Group".to_string(),
-                position: Vec3::default(),
+                name,
+                position,
                 children: Vec::new(),
                 parent: None,
             }));
@@ -1654,6 +1819,26 @@ impl EditorState {
         });
     }
 
+    pub fn camera_label(&self, compact: bool) -> Option<String> {
+        if !self.active().is_level() || self.active().is_workspace_placeholder() {
+            return None;
+        }
+        let zoom = format!("{:.1}x", self.camera.zoom);
+        if compact {
+            return Some(zoom);
+        }
+        let theme = self
+            .camera
+            .theme
+            .clone()
+            .unwrap_or_else(|| self.t().get("hud_unknown_theme"));
+        Some(format!(
+            "{}: {zoom}    {}: {theme}",
+            self.t().get("hud_zoom"),
+            self.t().get("hud_theme")
+        ))
+    }
+
     pub fn status_text(&self) -> String {
         let tab = self.active();
         if !tab.status.is_empty() {
@@ -1666,6 +1851,20 @@ impl EditorState {
             return self
                 .t()
                 .fmt_status_loaded(level.objects.len(), level.roots.len());
+        }
+        if let Some(save) = &tab.save {
+            let kind = match save.file_type {
+                SaveFileType::Progress => "save_file_type_progress",
+                SaveFileType::Contraption => "save_file_type_contraption",
+                SaveFileType::Achievements => "save_file_type_achievements",
+            };
+            return self.t().format(
+                "save_viewer_status_type_bytes",
+                &[
+                    ("type", self.t().get(kind)),
+                    ("bytes", save.xml.len().to_string()),
+                ],
+            );
         }
         self.t().get("status_welcome")
     }
@@ -1961,6 +2160,29 @@ mod tests {
     }
 
     #[test]
+    fn changing_language_updates_native_and_web_view_labels_without_a_scene_revision() {
+        use crate::i18n::locale::Language;
+        use nsh_core::platform::Locale;
+
+        let mut editor = editor();
+        editor.language = Language::from_preferred([Locale::EN_US]);
+        let scene_key = editor.canvas_scene_identity();
+        let scene = editor.canvas_scene().into_renderer_payload();
+        assert_eq!(scene.view.labels.ground, "Physics Ground");
+        editor.language = Language::from_preferred([Locale::parse("zh-CN").unwrap()]);
+        let view = editor.canvas_view();
+        let wire = serde_json::to_value(&view).unwrap();
+        let decoded: badpiggies_editor_renderer::ViewPayload =
+            serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.labels.ground, "物理地面");
+        assert_eq!(
+            view.into_renderer_payload().labels.ground,
+            decoded.labels.ground
+        );
+        assert_eq!(editor.canvas_scene_identity(), scene_key);
+    }
+
+    #[test]
     fn theme_preferences_map_to_storage_codes_and_shell_classes() {
         assert_eq!(
             ThemePreference::from_code("system"),
@@ -1991,6 +2213,34 @@ mod tests {
         editor.add_parent();
 
         assert!(!editor.active().is_empty_untitled());
+    }
+
+    #[test]
+    fn added_groups_use_the_draft_name_and_world_position() {
+        let mut editor = editor();
+        editor.new_tab();
+        editor.open_add_object(Some(Vec2 { x: -1.5, y: 2.0 }));
+        editor.set_add_object_name("  Hill  ".into());
+        editor.add_object.position.z = -2.0;
+        editor.add_parent();
+        editor.open_add_object(None);
+        editor.add_parent();
+        let level = editor.active().level.as_ref().unwrap();
+        let [LevelObject::Parent(group), LevelObject::Parent(default)] = level.objects.as_slice()
+        else {
+            panic!("expected two groups");
+        };
+        assert_eq!(group.name, "Hill");
+        assert_eq!(
+            group.position,
+            Vec3 {
+                x: -1.5,
+                y: 2.0,
+                z: -2.0
+            }
+        );
+        assert_eq!(default.name, "Group");
+        assert_eq!(default.position, Vec3::default());
     }
 
     #[test]
@@ -2093,6 +2343,170 @@ mod tests {
         );
         assert_eq!(editor.active().selected, BTreeSet::from([1]));
         assert!(editor.clipboard.is_none());
+    }
+
+    #[test]
+    fn exports_only_mark_the_exact_revision_as_saved() {
+        let mut editor = editor();
+        editor.mutate_level(|_| {});
+        let level = editor.active().revision;
+        editor.load_save(
+            "Progress.dat".into(),
+            "<data/>".into(),
+            SaveFileType::Progress,
+        );
+        editor.add_save_row();
+        let save = editor.active().revision;
+        editor.reorder_tabs(0, 1);
+        editor.finish_export(Some(level), Ok(()));
+        assert!(!editor.tabs[1].dirty);
+        assert!(editor.active().dirty);
+        editor.add_save_row();
+        editor.finish_export(Some(save), Ok(()));
+        assert!(editor.active().dirty);
+        editor.finish_export(None, Ok(()));
+        assert!(editor.active().dirty);
+        editor.finish_export(Some(editor.active().revision), Err("cancelled".into()));
+        assert!(editor.active().dirty);
+        editor.finish_export(Some(editor.active().revision), Ok(()));
+        assert!(!editor.active().dirty);
+    }
+
+    #[test]
+    fn export_names_match_the_game_file_type_and_dialog_filter() {
+        for (kind, input, encrypted, extension) in [
+            (
+                SaveFileType::Progress,
+                "Progress.XML",
+                "Progress.dat",
+                "dat",
+            ),
+            (SaveFileType::Progress, "backup.xml", "Progress.dat", "dat"),
+            (
+                SaveFileType::Achievements,
+                "test.xml",
+                "Achievements.xml",
+                "xml",
+            ),
+            (
+                SaveFileType::Contraption,
+                "A.1.xml",
+                "A.1.contraption",
+                "contraption",
+            ),
+        ] {
+            let mut editor = editor();
+            editor.load_save(input.into(), "<data/>".into(), kind);
+            let save = editor.active().save.as_ref().unwrap();
+            assert_eq!(
+                save.export_name(input, false),
+                (encrypted.into(), extension)
+            );
+            assert_eq!(
+                save.export_name(input, true).0,
+                input.replace(".XML", ".xml")
+            );
+        }
+    }
+
+    #[test]
+    fn xml_worker_results_follow_the_tab_and_ignore_later_edits() {
+        let mut editor = editor();
+        editor.load_save(
+            "Progress.dat".into(),
+            "<data/>".into(),
+            SaveFileType::Progress,
+        );
+        let (revision, _) = editor
+            .begin_save_xml_update("<data>1</data>".into())
+            .unwrap();
+        editor.new_tab();
+        editor.reorder_tabs(0, 1);
+        editor.finish_save_xml_update(revision, Err("first".into()));
+        editor.activate_tab(1);
+        assert_eq!(
+            editor
+                .active()
+                .save
+                .as_ref()
+                .unwrap()
+                .parse_error
+                .as_deref(),
+            Some("first")
+        );
+        editor
+            .begin_save_xml_update("<data>2</data>".into())
+            .unwrap();
+        editor.finish_save_xml_update(revision, Err("stale".into()));
+        assert_ne!(
+            editor
+                .active()
+                .save
+                .as_ref()
+                .unwrap()
+                .parse_error
+                .as_deref(),
+            Some("stale")
+        );
+    }
+
+    #[test]
+    fn stale_rows_cannot_overwrite_unparsed_or_invalid_xml() {
+        let mut editor = editor();
+        let original = "<data><Int key=\"coins\" value=\"42\" /></data>";
+        editor.load_save(
+            "Progress.dat".into(),
+            original.into(),
+            SaveFileType::Progress,
+        );
+        editor.select_all_save();
+        let (first, _) = editor.begin_save_xml_update("<data>".into()).unwrap();
+        editor.add_save_row();
+        assert!(!editor.can_undo());
+        let save = editor.active().save.as_ref().unwrap();
+        assert!(save.parsing() && save.selected.is_empty());
+        assert_eq!(save.xml, "<data>");
+        let (second, _) = editor.begin_save_xml_update("<data><Int".into()).unwrap();
+        editor.finish_save_xml_update(first, Ok(SaveData::Progress(Vec::new())));
+        assert!(editor.active().save.as_ref().unwrap().parsing());
+        editor.finish_save_xml_update(second, Err("invalid XML".into()));
+        editor.add_save_row();
+        assert_eq!(editor.active().save.as_ref().unwrap().xml, "<data><Int");
+        editor.undo();
+        let restored = editor.active().save.as_ref().unwrap();
+        assert_eq!(restored.xml, original);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.selected.len(), 1);
+        editor.redo();
+        assert!(editor.active().save.as_ref().unwrap().parse_error.is_some());
+    }
+
+    #[test]
+    fn filtering_prevents_hidden_rows_from_being_deleted() {
+        let mut editor = editor();
+        editor.load_save(
+            "Progress.dat".into(),
+            r#"<data><Int key="coins" value="42" /><Int key="stars" value="3" /></data>"#.into(),
+            SaveFileType::Progress,
+        );
+        editor.set_save_selection(0, false);
+        editor
+            .active_mut()
+            .save
+            .as_mut()
+            .unwrap()
+            .set_filter("STAR".into());
+        assert!(!editor.has_selection());
+        editor.select_all();
+        editor.delete_selected();
+        let save = editor.active().save.as_ref().unwrap();
+        assert!(save.xml.contains("coins"));
+        assert!(!save.xml.contains("stars"));
+        editor.undo();
+        assert_eq!(
+            editor.active().save.as_ref().unwrap().selected,
+            BTreeSet::from([1])
+        );
     }
 
     #[test]
@@ -2437,6 +2851,7 @@ fn sync_override_transforms(level: &mut LevelData, indices: &[ObjectIndex]) {
 
 #[derive(Serialize)]
 pub struct CanvasScene {
+    pub labels: &'static badpiggies_editor_core::renderer_protocol::ViewportLabels,
     pub document_key: String,
     pub revision: u64,
     pub file_name: String,
@@ -2462,8 +2877,9 @@ pub struct CanvasScene {
     pub has_clipboard: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct CanvasView {
+    pub labels: &'static badpiggies_editor_core::renderer_protocol::ViewportLabels,
     pub selected: Vec<ObjectIndex>,
     pub camera_command: u64,
     pub grid: bool,
@@ -2494,6 +2910,7 @@ impl CanvasScene {
             file_name: self.file_name,
             level: self.level,
             view: badpiggies_editor_renderer::ViewPayload {
+                labels: self.labels.clone(),
                 selected: self.selected,
                 grid: self.grid,
                 background: self.background,
@@ -2522,6 +2939,7 @@ impl CanvasScene {
 impl CanvasView {
     pub fn into_renderer_payload(self) -> badpiggies_editor_renderer::ViewPayload {
         badpiggies_editor_renderer::ViewPayload {
+            labels: self.labels.clone(),
             selected: self.selected,
             grid: self.grid,
             background: self.background,
@@ -2582,6 +3000,7 @@ impl EditorState {
     pub fn canvas_view(&self) -> CanvasView {
         let tab = self.active();
         CanvasView {
+            labels: &self.language.i18n().viewport,
             selected: tab.selected.iter().copied().collect(),
             camera_command: self.camera_command,
             grid: self.show_grid,
@@ -2607,6 +3026,7 @@ impl EditorState {
     pub fn canvas_scene(&self) -> CanvasScene {
         let tab = self.active();
         CanvasScene {
+            labels: &self.language.i18n().viewport,
             document_key: format!("{}:{}", self.active_tab, tab.file_name),
             revision: tab.revision,
             file_name: tab.file_name.clone(),
@@ -2633,3 +3053,5 @@ impl EditorState {
         }
     }
 }
+pub(crate) mod properties;
+pub(crate) mod tree;

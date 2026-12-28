@@ -1,6 +1,13 @@
 name: Release And Pages
 
 on:
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/actions/install-nsh/action.yml
+      - .github/workflows/release-pages.yml
+      - scripts/package-nsh-native.sh
+      - scripts/toolchain.sh
   push:
     branches:
       - master
@@ -8,9 +15,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-pages-${{ github.ref }}
@@ -19,7 +24,7 @@ concurrency:
 jobs:
   build_native:
     name: Native Shell (${{ matrix.os }})
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -45,19 +50,22 @@ jobs:
 
       - name: Package and verify the desktop app with Native Shell
         shell: bash
-        run: ./scripts/package-nsh-native.sh "$GITHUB_REF_NAME"
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/package-nsh-native.sh "$RELEASE_TAG"
 
       - name: Upload desktop package
         uses: actions/upload-artifact@v7
         with:
           name: badpiggies-editor-${{ runner.os }}-${{ runner.arch }}
-          path: target/nsh-native/*-${{ github.ref_name }}.${{ runner.os == 'Linux' && 'tar.gz' || 'zip' }}
+          path: target/nsh-native/*.${{ runner.os == 'Linux' && 'tar.gz' || 'zip' }}
           if-no-files-found: error
           compression-level: 0
 
   # WASM + Pages artifact.
   build_wasm:
     name: Build WASM
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
 
     steps:
@@ -110,6 +118,8 @@ jobs:
   publish_release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [build_native, build_wasm]
 
@@ -134,6 +144,10 @@ jobs:
   # Deploy to GitHub Pages.
   deploy_pages:
     name: Deploy To GitHub Pages
+    if: github.event_name == 'push'
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     needs: build_wasm
     environment:

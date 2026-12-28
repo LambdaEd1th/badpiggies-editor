@@ -62,7 +62,8 @@ runs:
         fi
         sdk="$(mktemp -d "$PWD/nsh-sdk.XXXXXX")"
         if [[ "$RUNNER_OS" == Windows ]]; then
-          unzip -q "$archive" -d "$sdk"
+          # Use Windows' ZIP-capable bsdtar, not Git Bash's GNU tar.
+          "$(cygpath -S)/tar.exe" -xf "$archive" -C "$sdk"
           bin="$(cygpath -m "$sdk/nsh/bin/nsh.exe")"
         else
           tar -xzf "$archive" -C "$sdk"

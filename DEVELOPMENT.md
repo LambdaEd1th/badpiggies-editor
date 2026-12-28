@@ -29,7 +29,7 @@ For a project-local SDK, see the paths in [toolchain.sh](scripts/toolchain.sh).
 ## Packaging
 
 Both scripts use `nsh package` and [app/nsh.json](app/nsh.json). Pass a tag such
-as `v0.5.0-beta3` as the first argument to override the manifest version.
+as `v0.5.0` as the first argument to override the manifest version.
 
 | Command | Output |
 |---|---|

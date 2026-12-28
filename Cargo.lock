@@ -175,7 +175,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "badpiggies-editor-app"
-version = "0.5.0-beta3"
+version = "0.5.0"
 dependencies = [
  "badpiggies_editor_core",
  "badpiggies_editor_renderer",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "badpiggies_editor_core"
-version = "0.5.0-beta3"
+version = "0.5.0"
 dependencies = [
  "aes",
  "cbc",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "badpiggies_editor_renderer"
-version = "0.5.0-beta3"
+version = "0.5.0"
 dependencies = [
  "badpiggies_editor_core",
  "bytemuck",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "badpiggies_editor_worker"
-version = "0.5.0-beta3"
+version = "0.5.0"
 dependencies = [
  "badpiggies_editor_core",
  "console_error_panic_hook",

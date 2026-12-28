@@ -130,7 +130,7 @@ pub struct LevelRenderer {
     /// Pre-built sprite draw data.
     sprite_data: Vec<sprites::SpriteDrawData>,
     /// Detected background theme name.
-    bg_theme: Option<&'static str>,
+    pub(crate) bg_theme: Option<&'static str>,
     /// Background override text from BackgroundObject.
     bg_override_text: Option<String>,
     /// Cached background layer grouping/tile data (rebuilt at level load).
@@ -179,7 +179,7 @@ pub struct LevelRenderer {
     pub box_select_result: Option<BoxSelectResult>,
     /// Object-oriented context-menu action requested this frame.
     pub context_action: Option<CanvasContextAction>,
-    /// Menu description handed to the Dioxus DOM layer after a secondary click.
+    /// Menu description sent to the editor after a secondary click.
     pub context_menu_request: Option<CanvasContextMenuRequest>,
     /// Object that should become selected due to a viewport context-menu click.
     pub context_selected_object: Option<ObjectIndex>,

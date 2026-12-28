@@ -147,9 +147,9 @@ fn parse_override_range(
         };
 
         result.push(OverrideNode {
-            node_type,
-            name,
-            value,
+            node_type: node_type.to_owned(),
+            name: name.to_owned(),
+            value: value.map(str::to_owned),
             children,
         });
         index = child_end;
@@ -162,31 +162,18 @@ fn indentation(line: &str) -> usize {
     line.len() - line.trim_start_matches('\t').len()
 }
 
-fn parse_override_line(trimmed: &str) -> (String, String, Option<String>) {
-    let trimmed = trimmed.trim_start_matches('\u{feff}');
-    if let Some(eq_pos) = trimmed.find(" = ").or_else(|| {
-        if trimmed.ends_with(" =") {
-            Some(trimmed.len() - 2)
-        } else {
-            None
-        }
-    }) {
-        let before = &trimmed[..eq_pos];
-        let after = if eq_pos + 3 <= trimmed.len() {
-            &trimmed[eq_pos + 3..]
-        } else {
-            ""
-        };
-        let mut parts = before.splitn(2, ' ');
-        let node_type = parts.next().unwrap_or_default().to_string();
-        let name = parts.next().unwrap_or_default().to_string();
-        return (node_type, name, Some(after.to_string()));
-    }
-
-    let mut parts = trimmed.splitn(2, ' ');
-    let node_type = parts.next().unwrap_or_default().to_string();
-    let name = parts.next().unwrap_or_default().to_string();
-    (node_type, name, None)
+/// Borrows the type, name and optional value of one Unity override line.
+pub fn parse_override_line(line: &str) -> (&str, &str, Option<&str>) {
+    let line = line.trim().trim_start_matches('\u{feff}');
+    let (head, value) = if let Some((head, value)) = line.split_once(" = ") {
+        (head, Some(value))
+    } else if let Some(head) = line.strip_suffix(" =") {
+        (head, Some(""))
+    } else {
+        (line, None)
+    };
+    let (node_type, name) = head.split_once(' ').unwrap_or((head, ""));
+    (node_type, name, value)
 }
 
 pub fn serialize_override_tree(nodes: &[OverrideNode]) -> String {

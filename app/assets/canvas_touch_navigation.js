@@ -18,6 +18,8 @@ function installCanvasTouchNavigation({
         )
     );
     const touches = new Map();
+    const pressedButtons = new Map();
+    let spaceHeld = false;
     let touchSequence = null;
     let longPressTimer = null;
     let gestureBaseline = null;
@@ -366,6 +368,28 @@ function installCanvasTouchNavigation({
         listen(canvas, "touchcancel", (event) => finishTouchEvent(event, false), { passive: false });
     }
 
+    const keys = canvas.ownerDocument?.defaultView ?? canvas;
+    listen(keys, "keydown", (event) => {
+        if (event.code !== "Space" || event.isComposing || event.ctrlKey || event.metaKey) return;
+        if (event.target?.isContentEditable || event.target?.matches?.("input, textarea, select")) return;
+        if (event.target !== canvas && !canvas.matches?.(":hover")) return;
+        event.preventDefault();
+        spaceHeld = true;
+    });
+    listen(keys, "keyup", (event) => {
+        if (event.code === "Space") spaceHeld = false;
+    });
+    listen(keys, "blur", () => { spaceHeld = false; });
+
+    const cancelPointer = (event) => {
+        // Cancellation and capture loss can report button -1. Only cancel
+        // a press still owned by the canvas, never the normal loss after up.
+        const button = pressedButtons.get(event.pointerId);
+        if (button === undefined) return;
+        pressedButtons.delete(event.pointerId);
+        forwardPointer("cancel", event, false, button);
+    };
+
     listen(canvas, "pointerenter", (event) => {
         if (event.pointerType !== "touch") forwardPointer("enter", event);
     });
@@ -384,7 +408,10 @@ function installCanvasTouchNavigation({
         } catch (_) {
             // Capture can fail when the pointer is no longer active.
         }
-        forwardPointer("down", event);
+        // Keep the same pan gesture if Space is released before the mouse.
+        const button = spaceHeld && event.button === 0 ? 1 : event.button;
+        pressedButtons.set(event.pointerId, button);
+        forwardPointer("down", event, false, button);
     }, { passive: false });
     listen(canvas, "pointermove", (event) => {
         if (event.pointerType === "touch") {
@@ -397,19 +424,24 @@ function installCanvasTouchNavigation({
         if (event.pointerType === "touch") {
             if (!useTouchEvents) finishPointerTouch(event, true);
         } else {
-            forwardPointer("up", event);
+            const button = pressedButtons.get(event.pointerId);
+            if (button === undefined) return;
+            pressedButtons.delete(event.pointerId);
+            forwardPointer("up", event, false, button);
         }
     }, { passive: false });
     listen(canvas, "pointercancel", (event) => {
         if (event.pointerType === "touch") {
             if (!useTouchEvents) finishPointerTouch(event, false);
         } else {
-            forwardPointer("cancel", event);
+            cancelPointer(event);
         }
     }, { passive: false });
     listen(canvas, "lostpointercapture", (event) => {
-        if (!useTouchEvents && event.pointerType === "touch" && touches.has(event.pointerId)) {
-            finishPointerTouch(event, false);
+        if (event.pointerType === "touch") {
+            if (!useTouchEvents && touches.has(event.pointerId)) finishPointerTouch(event, false);
+        } else {
+            cancelPointer(event);
         }
     });
 
@@ -422,6 +454,7 @@ function installCanvasTouchNavigation({
         directPointerMove = null;
         lastDirectPointerPoint = null;
         touches.clear();
+        pressedButtons.clear();
         touchSequence = null;
         gestureBaseline = null;
         latestGesture = null;

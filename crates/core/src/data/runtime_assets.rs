@@ -110,14 +110,14 @@ mod tests {
 
     #[test]
     fn installed_assets_can_be_read_and_listed() {
-        install_runtime_asset("test-registry/example.ftl", b"hello".to_vec());
+        install_runtime_asset("test-registry/example.txt", b"hello".to_vec());
         assert_eq!(
-            read_runtime_asset_text("test-registry/example.ftl"),
+            read_runtime_asset_text("test-registry/example.txt"),
             "hello"
         );
         assert_eq!(
-            list_runtime_assets("test-registry/", ".ftl"),
-            vec!["test-registry/example.ftl"]
+            list_runtime_assets("test-registry/", ".txt"),
+            vec!["test-registry/example.txt"]
         );
     }
 }

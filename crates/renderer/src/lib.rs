@@ -46,10 +46,6 @@ pub mod data {
     }
 }
 
-pub mod i18n {
-    pub mod locale;
-}
-
 #[cfg(target_arch = "wasm32")]
 mod web;
 

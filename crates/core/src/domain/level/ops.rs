@@ -35,7 +35,7 @@ impl LevelData {
         }
 
         // Rebuild objects with remapped indices
-        let old_objects: Vec<LevelObject> = self.objects.drain(..).collect();
+        let old_objects = std::mem::take(&mut self.objects);
         for (i, obj) in old_objects.into_iter().enumerate() {
             if to_delete.contains(&i) {
                 continue;

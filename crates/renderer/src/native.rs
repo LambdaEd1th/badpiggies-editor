@@ -53,7 +53,7 @@ fn preferred_surface_format(
     formats
         .iter()
         .copied()
-        .find(|format| !format.is_srgb())
+        .find(|format| !format.has_srgb_suffix())
         .unwrap_or(fallback)
 }
 
@@ -65,7 +65,7 @@ pub struct NativeFrame {
 
 pub struct NativeRendererHandle {
     _instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -78,6 +78,89 @@ pub struct NativeRendererHandle {
     backdrop_color: wgpu::Color,
 }
 
+enum Target {
+    Window(wgpu::Surface<'static>),
+    Image(Readback),
+}
+
+struct Readback {
+    texture: wgpu::Texture,
+    buffer: wgpu::Buffer,
+    stride: u32,
+}
+
+impl Readback {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("editor viewport image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("editor viewport readback"),
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            texture,
+            buffer,
+            stride,
+        }
+    }
+
+    fn pixels(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Vec<u8>, String> {
+        let extent = self.texture.size();
+        let mut copy = device.create_command_encoder(&Default::default());
+        copy.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.stride),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        let index = queue.submit([copy.finish()]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let slice = self.buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: index,
+                timeout: None,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+        let mut pixels = Vec::with_capacity(extent.width as usize * extent.height as usize * 4);
+        for row in data.chunks_exact(self.stride as usize) {
+            pixels.extend_from_slice(&row[..extent.width as usize * 4]);
+        }
+        drop(data);
+        self.buffer.unmap();
+        Ok(pixels)
+    }
+}
+
 impl NativeRendererHandle {
     pub fn new(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
@@ -88,10 +171,32 @@ impl NativeRendererHandle {
         let surface = instance
             .create_surface(target)
             .map_err(|error| format!("failed to create native renderer surface: {error}"))?;
+        Self::from_surface(instance, surface, width, height)
+    }
+
+    pub fn from_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        Self::create(instance, Some(surface), width, height)
+    }
+
+    pub fn offscreen(width: u32, height: u32) -> Result<Self, String> {
+        Self::create(wgpu::Instance::default(), None, width, height)
+    }
+
+    fn create(
+        instance: wgpu::Instance,
+        surface: Option<wgpu::Surface<'static>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
+            compatible_surface: surface.as_ref(),
             apply_limit_buckets: false,
         }))
         .map_err(|error| format!("failed to request native GPU adapter: {error}"))?;
@@ -100,23 +205,44 @@ impl NativeRendererHandle {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            default_queue: Default::default(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|error| format!("failed to request native GPU device: {error}"))?;
         let width = width.max(1);
         let height = height.max(1);
-        let mut config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or_else(|| {
-                "native renderer surface is unsupported by the GPU adapter".to_string()
-            })?;
-        config.format =
-            preferred_surface_format(&surface.get_capabilities(&adapter).formats, config.format);
-        config.color_space = wgpu::SurfaceColorSpace::Srgb;
-        config.present_mode = wgpu::PresentMode::Fifo;
-        config.desired_maximum_frame_latency = 2;
-        surface.configure(&device, &config);
+        let (target, config) = if let Some(surface) = surface {
+            let mut config = surface
+                .get_default_config(&adapter, width, height)
+                .ok_or_else(|| {
+                    "native renderer surface is unsupported by the GPU adapter".to_string()
+                })?;
+            config.format = preferred_surface_format(
+                &surface.get_capabilities(&adapter).formats,
+                config.format,
+            );
+            config.color_space = wgpu::SurfaceColorSpace::Srgb;
+            config.present_mode = wgpu::PresentMode::Fifo;
+            config.desired_maximum_frame_latency = 2;
+            surface.configure(&device, &config);
+            (Target::Window(surface), config)
+        } else {
+            (
+                Target::Image(Readback::new(&device, width, height)),
+                wgpu::SurfaceConfiguration {
+                    width,
+                    height,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    color_space: wgpu::SurfaceColorSpace::Srgb,
+                    desired_maximum_frame_latency: 2,
+                    present_mode: wgpu::PresentMode::Fifo,
+                    alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                    view_formats: vec![],
+                },
+            )
+        };
         log::info!(
             "Native wgpu surface configured with {:?}/{:?} at {}x{}",
             config.format,
@@ -131,7 +257,7 @@ impl NativeRendererHandle {
         app.ready();
         Ok(Self {
             _instance: instance,
-            surface,
+            target,
             device,
             queue,
             config,
@@ -177,13 +303,16 @@ impl NativeRendererHandle {
     }
 
     pub fn set_backdrop_color(&mut self, red: u8, green: u8, blue: u8) {
-        self.backdrop_color = wgpu::Color {
+        let color = wgpu::Color {
             r: f64::from(red) / 255.0,
             g: f64::from(green) / 255.0,
             b: f64::from(blue) / 255.0,
             a: 1.0,
         };
-        self.context.request_repaint();
+        if color != self.backdrop_color {
+            self.backdrop_color = color;
+            self.context.request_repaint();
+        }
     }
 
     pub fn resize_surface(&mut self, width: u32, height: u32) {
@@ -194,7 +323,10 @@ impl NativeRendererHandle {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        match &mut self.target {
+            Target::Window(s) => s.configure(&self.device, &self.config),
+            Target::Image(image) => *image = Readback::new(&self.device, width, height),
+        }
         self.context.request_repaint();
     }
 
@@ -280,28 +412,33 @@ impl NativeRendererHandle {
         self.app.ui(&mut ui);
         let commands = ui.take_commands();
 
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                self.context.request_repaint();
-                None
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                self.context.request_repaint();
-                None
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                log::error!("native wgpu surface frame failed validation");
-                self.context.request_repaint();
-                None
-            }
+        let frame = match &self.target {
+            Target::Image(_) => None,
+            Target::Window(surface) => match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    surface.configure(&self.device, &self.config);
+                    self.context.request_repaint();
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    self.context.request_repaint();
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    log::error!("native wgpu surface frame failed validation");
+                    self.context.request_repaint();
+                    None
+                }
+            },
         };
-        if let Some(frame) = frame {
-            let view = frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
+        let texture = match &self.target {
+            Target::Image(image) => Some(&image.texture),
+            Target::Window(_) => frame.as_ref().map(|f| &f.texture),
+        };
+        if let Some(texture) = texture {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             self.gpu2d_renderer.render_in_viewport(
                 &self.device,
                 &self.queue,
@@ -315,6 +452,8 @@ impl NativeRendererHandle {
                 self.backdrop_color,
                 self.viewport.corner_radius,
             );
+        }
+        if let Some(frame) = frame {
             self.queue.present(frame);
         }
 
@@ -322,6 +461,14 @@ impl NativeRendererHandle {
             cursor: self.context.cursor_icon().css(),
             events: self.app.drain_events(),
             needs_repaint: self.context.repaint_requested(),
+        }
+    }
+
+    /// Tightly packed, top-down RGBA for hosts without a swapchain child view.
+    pub fn read_pixels(&self) -> Result<Vec<u8>, String> {
+        match &self.target {
+            Target::Image(image) => image.pixels(&self.device, &self.queue),
+            Target::Window(_) => Err("not an offscreen renderer".into()),
         }
     }
 }

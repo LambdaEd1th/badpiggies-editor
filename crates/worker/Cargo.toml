@@ -13,10 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
 
-[dependencies]
-badpiggies_editor_core = { path = "../core", default-features = false }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+badpiggies_editor_core = { path = "../core", default-features = false }
 console_error_panic_hook = "0.1"
 serde = "1"
 serde-wasm-bindgen = "0.6"

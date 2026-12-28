@@ -1,14 +1,13 @@
 const backend = "worker";
 const runtimeThreadCount = 1;
 const fallbackReason = "";
-const rendererVersion = "20260723-mobile-object-gestures-1";
 
 const wasmReady = (async () => {
     const runtime = await import(
-        `./pkg/badpiggies_editor_renderer.js?v=${rendererVersion}`
+        `./pkg/badpiggies_editor_renderer.js${self.location.search}`
     );
     await runtime.default({
-        module_or_path: `./pkg/badpiggies_editor_renderer_bg.wasm?v=${rendererVersion}`,
+        module_or_path: `./pkg/badpiggies_editor_renderer_bg.wasm${self.location.search}`,
     });
     return runtime;
 })();

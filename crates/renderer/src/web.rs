@@ -12,7 +12,6 @@ use crate::gpu2d;
 
 const RENDERER_ASSETS: &[&str] = &[
     "data/Bad-Piggies-2.3.6-Unity-Windows.unitypackage",
-    "locales/en-US.ftl",
     "shader/e2d__curve.wgsl",
     "shader/_custom__unlit_color_geometry__terrain_fill.wgsl",
     "shader/unlit__transparent_cutout__sprite.wgsl",
@@ -394,6 +393,7 @@ async fn create_runtime(canvas: CanvasTarget, asset_root: &str) -> Result<Runtim
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            default_queue: Default::default(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         })

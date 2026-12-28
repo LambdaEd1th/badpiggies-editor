@@ -1,6 +1,7 @@
 //! Camera pan / zoom + bounds-rect drag.
 
 use crate::domain::types::Vec2;
+use crate::gpu2d::{PointerButton, Response};
 
 use super::super::{
     BoundsDragResult, BoundsDragState, BoundsEditTarget, BoundsHandle, BoundsHandleHit, Camera,
@@ -43,23 +44,20 @@ impl LevelRenderer {
         }
     }
 
-    pub(super) fn handle_pan_mode(
-        &mut self,
-        response: &crate::gpu2d::Response,
-        _is_shift: bool,
-        _is_alt: bool,
-    ) {
-        if response.dragged_by(crate::gpu2d::PointerButton::Primary)
-            || response.drag_completed_by(crate::gpu2d::PointerButton::Primary)
-            || response.dragged_by(crate::gpu2d::PointerButton::Middle)
-        {
+    /// A frame can receive both the last movement and the release.
+    pub(super) fn handle_pan(&mut self, response: &Response, allow_primary: bool) -> bool {
+        self.panning = response.dragged_by(PointerButton::Middle)
+            || response.dragged_by(PointerButton::Secondary)
+            || (allow_primary && response.dragged_by(PointerButton::Primary));
+        let finished = response.drag_completed_by(PointerButton::Middle)
+            || response.drag_completed_by(PointerButton::Secondary)
+            || (allow_primary && response.drag_completed_by(PointerButton::Primary));
+        if self.panning || finished {
             let delta = response.drag_delta();
             self.camera.center.x -= delta.x / self.camera.zoom;
             self.camera.center.y += delta.y / self.camera.zoom;
-            self.panning = true;
-        } else {
-            self.panning = false;
         }
+        self.panning || finished
     }
 
     /// Handle zoom (scroll wheel + pinch-to-zoom). Shared across all modes.
@@ -110,51 +108,70 @@ impl LevelRenderer {
             return false;
         }
 
-        let edge_threshold = 8.0; // screen pixels
-        let node_threshold = 9.0; // screen pixels
-
-        if let Some(drag) = self.bounds_dragging {
-            if response.dragged_by(crate::gpu2d::PointerButton::Primary) {
-                if let Some(pointer) = response.interact_pointer_pos() {
-                    let current = self.camera.screen_to_world(pointer, canvas_center);
-                    let dx = current.x - drag.start_mouse.x;
-                    let dy = current.y - drag.start_mouse.y;
-                    let [otl_x, otl_y, ow, oh] = drag.original_limits;
-                    let new_limits = match drag.handle {
-                        BoundsHandle::Move => [otl_x + dx, otl_y + dy, ow, oh],
-                        BoundsHandle::Left => {
-                            let nw = (ow - dx).max(1.0);
-                            [otl_x + ow - nw, otl_y, nw, oh]
-                        }
-                        BoundsHandle::Right => [otl_x, otl_y, (ow + dx).max(1.0), oh],
-                        BoundsHandle::Top => {
-                            let nh = (oh + dy).max(1.0);
-                            [
-                                otl_x,
-                                otl_y + dy - (nh - oh - dy),
-                                nh.max(1.0).min(oh + dy).max(1.0),
-                                oh,
-                            ]
-                        }
-                        BoundsHandle::Bottom => [otl_x, otl_y, ow, (oh - dy).max(1.0)],
-                        _ => {
-                            // Compute for corner handles
-                            Self::compute_corner_drag(drag.handle, [otl_x, otl_y, ow, oh], (dx, dy))
-                        }
-                    };
-                    // Fix Top handle: topLeft.y moves with dy, height grows with dy
-                    let new_limits = match drag.handle {
-                        BoundsHandle::Top => {
-                            let nh = (oh + dy).max(1.0);
-                            [otl_x, otl_y + (nh - oh), ow, nh]
-                        }
-                        _ => new_limits,
-                    };
-                    self.set_bounds_for_target(drag.target, new_limits);
-                }
-                return true;
+        let primary = PointerButton::Primary;
+        if self.bounds_dragging.is_none() && self.route_node_dragging.is_none() {
+            // Hit-test the press even if the pointer has already left the handle.
+            let press = response.drag_start_pos(primary);
+            let pointer = press.or_else(|| response.hover_pos());
+            self.route_node_hovered =
+                pointer.and_then(|pos| self.detect_route_node(pos, canvas_center, 9.0));
+            self.bounds_hovered_handle = if self.route_node_hovered.is_none() {
+                pointer.and_then(|pos| self.detect_visible_bounds_handle(pos, canvas_center, 8.0))
+            } else {
+                None
+            };
+            let Some(pointer) = press else {
+                return false;
+            };
+            let world = self.camera.screen_to_world(pointer, canvas_center);
+            if let Some(target) = self.route_node_hovered {
+                self.route_node_dragging = Some(RouteNodeDragState {
+                    target,
+                    start_mouse: world,
+                    original_pos: self.route_node_position(target).unwrap_or(world),
+                    original_bounds: Self::route_node_bounds_target(target)
+                        .and_then(|bounds_target| self.bounds_for_target(bounds_target)),
+                });
+            } else if let Some(hit) = self.bounds_hovered_handle
+                && let Some(limits) = self.bounds_for_target(hit.target)
+            {
+                self.bounds_dragging = Some(BoundsDragState {
+                    target: hit.target,
+                    handle: hit.handle,
+                    start_mouse: world,
+                    original_limits: limits,
+                });
+            } else {
+                return false;
             }
-            if response.drag_stopped_by(crate::gpu2d::PointerButton::Primary) {
+        }
+
+        // Apply the last position before committing, including single-frame drags.
+        let current = response
+            .interact_pointer_pos()
+            .map(|pointer| self.camera.screen_to_world(pointer, canvas_center));
+        if let Some(drag) = self.bounds_dragging {
+            if let Some(current) = current {
+                let dx = current.x - drag.start_mouse.x;
+                let dy = current.y - drag.start_mouse.y;
+                let [x, y, w, h] = drag.original_limits;
+                let new_limits = match drag.handle {
+                    BoundsHandle::Move => [x + dx, y + dy, w, h],
+                    BoundsHandle::Left => {
+                        let nw = (w - dx).max(1.0);
+                        [x + w - nw, y, nw, h]
+                    }
+                    BoundsHandle::Right => [x, y, (w + dx).max(1.0), h],
+                    BoundsHandle::Top => {
+                        let nh = (h + dy).max(1.0);
+                        [x, y + (nh - h), w, nh]
+                    }
+                    BoundsHandle::Bottom => [x, y, w, (h - dy).max(1.0)],
+                    _ => Self::compute_corner_drag(drag.handle, drag.original_limits, (dx, dy)),
+                };
+                self.set_bounds_for_target(drag.target, new_limits);
+            }
+            if response.drag_stopped_by(primary) {
                 let new_bounds = self
                     .bounds_for_target(drag.target)
                     .unwrap_or(drag.original_limits);
@@ -163,40 +180,33 @@ impl LevelRenderer {
                     target: drag.target,
                     new_bounds,
                 });
-                return false;
             }
-        }
-
-        if let Some(drag) = self.route_node_dragging {
-            if response.dragged_by(crate::gpu2d::PointerButton::Primary) {
-                if let Some(pointer) = response.interact_pointer_pos() {
-                    let current = self.camera.screen_to_world(pointer, canvas_center);
-                    let dx = current.x - drag.start_mouse.x;
-                    let dy = current.y - drag.start_mouse.y;
-                    match drag.target {
-                        RouteNodeTarget::InitialView
-                        | RouteNodeTarget::CameraLimits
-                        | RouteNodeTarget::ConstructionView => {
-                            if let Some(target) = Self::route_node_bounds_target(drag.target)
-                                && let Some([tl_x, tl_y, w, h]) = drag.original_bounds
-                            {
-                                self.set_bounds_for_target(target, [tl_x + dx, tl_y + dy, w, h]);
-                            }
-                        }
-                        RouteNodeTarget::CustomPreview(index) => {
-                            self.set_custom_route_point(
-                                index,
-                                Vec2 {
-                                    x: drag.original_pos.x + dx,
-                                    y: drag.original_pos.y + dy,
-                                },
-                            );
+        } else if let Some(drag) = self.route_node_dragging {
+            if let Some(current) = current {
+                let dx = current.x - drag.start_mouse.x;
+                let dy = current.y - drag.start_mouse.y;
+                match drag.target {
+                    RouteNodeTarget::InitialView
+                    | RouteNodeTarget::CameraLimits
+                    | RouteNodeTarget::ConstructionView => {
+                        if let Some(target) = Self::route_node_bounds_target(drag.target)
+                            && let Some([tl_x, tl_y, w, h]) = drag.original_bounds
+                        {
+                            self.set_bounds_for_target(target, [tl_x + dx, tl_y + dy, w, h]);
                         }
                     }
+                    RouteNodeTarget::CustomPreview(index) => {
+                        self.set_custom_route_point(
+                            index,
+                            Vec2 {
+                                x: drag.original_pos.x + dx,
+                                y: drag.original_pos.y + dy,
+                            },
+                        );
+                    }
                 }
-                return true;
             }
-            if response.drag_stopped_by(crate::gpu2d::PointerButton::Primary) {
+            if response.drag_stopped_by(primary) {
                 match drag.target {
                     RouteNodeTarget::InitialView
                     | RouteNodeTarget::CameraLimits
@@ -220,54 +230,9 @@ impl LevelRenderer {
                     }
                 }
                 self.route_node_dragging = None;
-                return false;
             }
         }
-
-        let route_target = response
-            .hover_pos()
-            .and_then(|pointer| self.detect_route_node(pointer, canvas_center, node_threshold));
-        self.route_node_hovered = route_target;
-        self.bounds_hovered_handle = None;
-
-        if let Some(target) = route_target {
-            if response.drag_started_by(crate::gpu2d::PointerButton::Primary)
-                && let Some(pointer) = response.interact_pointer_pos()
-            {
-                let world = self.camera.screen_to_world(pointer, canvas_center);
-                self.route_node_dragging = Some(RouteNodeDragState {
-                    target,
-                    start_mouse: world,
-                    original_pos: self.route_node_position(target).unwrap_or(world),
-                    original_bounds: Self::route_node_bounds_target(target)
-                        .and_then(|bounds_target| self.bounds_for_target(bounds_target)),
-                });
-                return true;
-            }
-            return response.dragged_by(crate::gpu2d::PointerButton::Primary);
-        }
-
-        let handle = response.hover_pos().and_then(|pointer| {
-            self.detect_visible_bounds_handle(pointer, canvas_center, edge_threshold)
-        });
-        self.bounds_hovered_handle = handle;
-
-        if let Some(hit) = handle
-            && response.drag_started_by(crate::gpu2d::PointerButton::Primary)
-            && let Some(pointer) = response.interact_pointer_pos()
-            && let Some(limits) = self.bounds_for_target(hit.target)
-        {
-            let world = self.camera.screen_to_world(pointer, canvas_center);
-            self.bounds_dragging = Some(BoundsDragState {
-                target: hit.target,
-                handle: hit.handle,
-                start_mouse: world,
-                original_limits: limits,
-            });
-            return true;
-        }
-
-        handle.is_some() && response.dragged_by(crate::gpu2d::PointerButton::Primary)
+        true
     }
 
     fn bounds_for_target(&self, target: BoundsEditTarget) -> Option<[f32; 4]> {
@@ -492,15 +457,74 @@ impl LevelRenderer {
 }
 
 #[cfg(test)]
-mod touch_transform_tests {
-    use super::{Camera, apply_touch_transform};
+mod tests {
+    use super::{Camera, LevelRenderer, apply_touch_transform};
     use crate::domain::types::Vec2;
+    use crate::engine::RawInput;
+    use crate::gpu2d::vec2;
 
     fn assert_close(actual: f32, expected: f32) {
         assert!(
             (actual - expected).abs() < 0.0001,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn pan_distance_is_independent_of_frame_boundaries() {
+        for button in [0, 1, 2] {
+            for split in [false, true] {
+                let mut renderer = LevelRenderer::new_for_test();
+                let mut input = RawInput::default();
+                input.pointer_event(
+                    "down", 80., 100., button, 1, false, false, false, false, "mouse",
+                );
+                if split {
+                    renderer.handle_pan(&input.frame(320, 240, 0.016).1, true);
+                }
+                input.pointer_event(
+                    "move", 180., 75., -1, 0, false, false, false, false, "mouse",
+                );
+                input.pointer_event(
+                    "up", 180., 75., button, 0, false, false, false, false, "mouse",
+                );
+                assert!(renderer.handle_pan(&input.frame(320, 240, 0.016).1, button == 0));
+                assert!(!renderer.handle_pan(&input.frame(320, 240, 0.016).1, true));
+                assert_close(renderer.camera.center.x, -2.5);
+                assert_close(renderer.camera.center.y, -0.625);
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_and_route_use_press_target_and_final_release_in_one_frame() {
+        let mut renderer = LevelRenderer::new_for_test();
+        renderer.show_preview_route = true;
+        renderer.initial_view_bounds = Some([-2., 1., 4., 2.]);
+        let mut input = RawInput::default();
+        let center = vec2(160., 120.);
+        input.pointer_event(
+            "down", 240., 120., 0, 1, false, false, false, false, "mouse",
+        );
+        input.pointer_event("up", 280., 120., 0, 0, false, false, false, false, "mouse");
+        assert!(renderer.handle_bounds_drag(&input.frame(320, 240, 0.016).1, center));
+        assert_eq!(
+            renderer.bounds_drag_result.take().unwrap().new_bounds,
+            [-2., 1., 5., 2.]
+        );
+        assert!(renderer.bounds_dragging.is_none());
+
+        renderer.custom_preview_route = Some(vec![Vec2::default()]);
+        input.pointer_event(
+            "down", 160., 120., 0, 1, false, false, false, false, "mouse",
+        );
+        input.pointer_event("up", 200., 100., 0, 0, false, false, false, false, "mouse");
+        assert!(renderer.handle_bounds_drag(&input.frame(320, 240, 0.016).1, center));
+        let node = renderer.route_node_drag_result.take().unwrap();
+        assert_close(node.new_position.x, 1.);
+        assert_close(node.new_position.y, 0.5);
+        assert!(renderer.route_node_dragging.is_none());
+        assert!(!renderer.handle_bounds_drag(&input.frame(320, 240, 0.016).1, center));
     }
 
     #[test]

@@ -1,17 +1,35 @@
-return (async function () {
-    const RENDERER_VERSION = "20260723-mobile-object-gestures-1";
-    const DIOXUS_ASSET_ROOT = __BP_ASSET_ROOT__;
+// Resolve both canvas hosts from this script, including when served below a Pages subpath.
+window.bpRendererAssets = (() => {
+    const script = new URL(document.currentScript.src);
+    const root = new URL(".", script).href.slice(0, -1);
+    const url = file => `${root}/renderer/${file}${script.search}`;
+    let loading;
+    async function load() {
+        const renderer = await import(url("pkg/badpiggies_editor_renderer.js"));
+        await renderer.default({ module_or_path: url("pkg/badpiggies_editor_renderer_bg.wasm") });
+        return renderer;
+    }
+    return {
+        root,
+        worker: url("badpiggies-render-worker.js"),
+        load() {
+            loading ??= load().catch(error => {
+                loading = null;
+                throw error;
+            });
+            return loading;
+        },
+    };
+})();
+
+function mountEditorCanvas(canvas, dispatch, ownShortcuts = true) {
+    const assets = window.bpRendererAssets;
     const REPORT_FRAME_STATS = new URLSearchParams(window.location.search).has("renderStats");
     window.bpEditorCanvas?.destroy();
     window.bpContraptionPreview?.destroy();
 
-    const send = (message) => {
-        try {
-            dioxus.send(message);
-        } catch (_) {
-            // The evaluator may be shutting down with its component.
-        }
-    };
+    let destroyed = false;
+    const send = (message) => { if (!destroyed) dispatch(message); };
 
     let backend = null;
     let pendingScene = null;
@@ -26,55 +44,12 @@ return (async function () {
     let currentCanvas = null;
     let runtime = null;
 
-    window.bpRendererEvent = (message) => send(message);
-
-    function absoluteAsset(relative) {
-        const root = new URL(DIOXUS_ASSET_ROOT, document.baseURI).href.replace(/\/$/, "");
-        return relative ? `${root}/${relative}` : root;
-    }
+    window.bpRendererEvent = send;
 
     function reportError(error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error("Bad Piggies renderer:", error);
         send({ type: "error", message: `Renderer failed: ${message}` });
-    }
-
-    async function importRendererModule(moduleUrl) {
-        try {
-            const module = await import(moduleUrl);
-            currentCanvas.dataset.rendererModule = "direct";
-            return module;
-        } catch (directError) {
-            // WKWebView rejects ES-module imports from Dioxus' custom asset
-            // protocol, although ordinary fetches from the same URL work.
-            try {
-                const response = await fetch(moduleUrl);
-                if (!response.ok && response.status !== 0) {
-                    throw new Error(`HTTP ${response.status} ${response.statusText}`);
-                }
-                const source = await response.text();
-                if (!source.trim()) {
-                    throw new Error("renderer module source is empty");
-                }
-                const blobUrl = URL.createObjectURL(new Blob(
-                    [`${source}\n//# sourceURL=${moduleUrl}`],
-                    { type: "text/javascript" },
-                ));
-                try {
-                    const module = await import(blobUrl);
-                    currentCanvas.dataset.rendererModule = "blob";
-                    return module;
-                } finally {
-                    URL.revokeObjectURL(blobUrl);
-                }
-            } catch (fallbackError) {
-                throw new Error(
-                    `Unable to load renderer module (${moduleUrl}). ` +
-                    `Direct import: ${String(directError)}. ` +
-                    `Blob fallback: ${String(fallbackError)}`,
-                );
-            }
-        }
     }
 
     function canvasSize(canvas) {
@@ -198,6 +173,8 @@ return (async function () {
                 }
             },
             destroy() {
+                destroyed = true;
+                window.removeEventListener("beforeunload", onBeforeUnload);
                 if (animationFrame) cancelAnimationFrame(animationFrame);
                 animationFrame = 0;
                 framePending = false;
@@ -214,6 +191,7 @@ return (async function () {
                     backend.handle.destroy();
                 }
                 backend = null;
+                if (window.bpRendererEvent === send) delete window.bpRendererEvent;
                 if (window.bpEditorCanvas === runtime) window.bpEditorCanvas = null;
             },
         };
@@ -246,7 +224,7 @@ return (async function () {
             post(queuedPointerMove);
             queuedPointerMove = null;
         };
-        const forwardPointer = (kind, event, coalesce = false) => {
+        const forwardPointer = (kind, event, coalesce = false, button = event.button) => {
             if (!backend) return;
             const [x, y] = localPoint(event);
             const message = {
@@ -254,7 +232,7 @@ return (async function () {
                 kind,
                 x,
                 y,
-                button: event.button,
+                button,
                 detail: event.detail || 0,
                 source: event.pointerType || "mouse",
                 ...modifiers(event),
@@ -374,7 +352,7 @@ return (async function () {
             return false;
         }
         const worker = new Worker(
-            `${absoluteAsset("renderer/badpiggies-render-worker.js")}?v=${RENDERER_VERSION}`,
+            assets.worker,
             { type: "module", name: "badpiggies-renderer" },
         );
         let transferred = false;
@@ -394,7 +372,7 @@ return (async function () {
             worker.postMessage({
                 type: "init",
                 canvas: offscreen,
-                assetRoot: absoluteAsset("").replace(/\/$/, ""),
+                assetRoot: assets.root,
                 reportStats: REPORT_FRAME_STATS,
                 ...size,
             }, [offscreen]);
@@ -424,13 +402,10 @@ return (async function () {
     }
 
     async function startMainRenderer(canvas) {
-        const moduleUrl = `${absoluteAsset("renderer/pkg/badpiggies_editor_renderer.js")}?v=${RENDERER_VERSION}`;
-        const wasmUrl = `${absoluteAsset("renderer/pkg/badpiggies_editor_renderer_bg.wasm")}?v=${RENDERER_VERSION}`;
-        const renderer = await importRendererModule(moduleUrl);
         canvas.dataset.rendererStage = "loading-wasm";
-        await renderer.default({ module_or_path: wasmUrl });
+        const renderer = await assets.load();
         const handle = new renderer.RendererHandle();
-        await handle.start(canvas, absoluteAsset("").replace(/\/$/, ""));
+        await handle.start(canvas, assets.root);
         backend = { kind: "main", handle, canvas };
         canvas.dataset.rendererBackend = "main";
         canvas.dataset.rendererRuntime = "single";
@@ -495,11 +470,6 @@ return (async function () {
     }
 
     async function attach() {
-        const canvas = document.getElementById("editor-canvas");
-        if (!canvas) {
-            requestAnimationFrame(attach);
-            return;
-        }
         if (starting || backend) return;
         starting = true;
         currentCanvas = canvas;
@@ -512,13 +482,15 @@ return (async function () {
             const workerStarted = rendererMode === "main"
                 ? false
                 : await startWorkerRenderer(canvas);
+            if (destroyed) { runtime.destroy(); return; }
             if (!workerStarted) {
                 currentCanvas = runtime.canvas;
                 currentCanvas.dataset.rendererStage = "loading-main-thread";
                 await startMainRenderer(currentCanvas);
+                if (destroyed) { runtime.destroy(); return; }
             }
             removeInputListeners = installInput(currentCanvas);
-            removeShortcutListener = installShortcuts();
+            if (ownShortcuts) removeShortcutListener = installShortcuts();
             installResize(currentCanvas);
             currentCanvas.classList.remove("renderer-loading", "renderer-error");
             currentCanvas.classList.add("renderer-ready");
@@ -538,6 +510,6 @@ return (async function () {
     const onBeforeUnload = () => runtime?.destroy();
     window.addEventListener("beforeunload", onBeforeUnload, { once: true });
 
-    await attach();
-    await new Promise(() => {});
-})();
+    void attach();
+    return runtime;
+}

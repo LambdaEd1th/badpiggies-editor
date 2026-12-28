@@ -79,20 +79,16 @@ fn traverse_prefab(
         return;
     };
 
-    let current_mat;
-    let current_z;
-    if is_root {
-        current_mat = IDENTITY_MAT;
-        current_z = 0.0;
+    let (current_mat, current_z) = if is_root {
+        (IDENTITY_MAT, 0.0)
     } else {
         let local = make_local_trs(
             [transform.pos_x, transform.pos_y],
             [transform.scale_x, transform.scale_y],
             [transform.qx, transform.qy, transform.qz, transform.qw],
         );
-        current_mat = mat_compose(parent_mat, local);
-        current_z = parent_z + transform.pos_z;
-    }
+        (mat_compose(parent_mat, local), parent_z + transform.pos_z)
+    };
 
     let game_object_id = transform.game_object_id.as_str();
     let Some(game_object) = ctx.parsed.game_objects.get(game_object_id) else {

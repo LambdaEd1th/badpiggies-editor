@@ -230,7 +230,7 @@ pub enum CanvasContextAction {
     Delete(Vec<ObjectIndex>),
 }
 
-/// Context-menu state emitted by the raw canvas for the Dioxus shell to show.
+/// Context-menu state emitted by the canvas for the editor to display.
 pub struct CanvasContextMenuRequest {
     pub screen_pos: crate::gpu2d::Pos2,
     pub world_pos: Option<Vec2>,

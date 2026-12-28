@@ -1,0 +1,12 @@
+roots: [0]
+objects:
+  - !Prefab
+    name: TestObject
+    position: {x: 0, y: 0, z: 0}
+    prefab_index: 0
+    rotation: {x: 0, y: 0, z: 0}
+    scale: {x: 1, y: 1, z: 1}
+    data_type: PrefabOverrides
+    override_data:
+      raw_text: "GameObject TestObject\n\tComponent UnityEngine.Transform\n\t\tFloat x = 1.5\n\t\tString label = Hello\n\t\tBool active = True\n"
+      raw_bytes: []

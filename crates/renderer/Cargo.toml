@@ -16,14 +16,11 @@ wasm-opt = false
 [dependencies]
 badpiggies_editor_core = { path = "../core", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
-fluent-bundle = "0.16"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sys-locale = { version = "0.3", features = ["js"] }
-unic-langid = { version = "0.9", features = ["macros"] }
-wgpu = "30"
+wgpu = "31"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cosmic-text = "0.19"

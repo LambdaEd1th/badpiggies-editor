@@ -290,6 +290,29 @@ impl LevelRenderer {
         }
     }
 
+    pub(super) fn terrain_node_hit(
+        &self,
+        world: Vec2,
+        selected: &BTreeSet<ObjectIndex>,
+    ) -> Option<(ObjectIndex, usize)> {
+        let mut nearest = None;
+        let mut distance_sq = (8.0 / self.camera.zoom).powi(2);
+        for terrain in &self.terrain_data {
+            if !selected.contains(&terrain.object_index) || terrain.curve_world_verts.len() < 2 {
+                continue;
+            }
+            let (dx, dy) = self.terrain_drag_offset(terrain.object_index);
+            for (index, &(x, y)) in terrain.curve_world_verts.iter().enumerate() {
+                let d = (x + dx - world.x).powi(2) + (y + dy - world.y).powi(2);
+                if d < distance_sq {
+                    distance_sq = d;
+                    nearest = Some((terrain.object_index, index));
+                }
+            }
+        }
+        nearest
+    }
+
     /// Draw selection outlines and node handles for terrain curves.
     pub(super) fn draw_terrain_selection(
         &mut self,
@@ -297,7 +320,9 @@ impl LevelRenderer {
         canvas_center: crate::gpu2d::Vec2,
         selected: &BTreeSet<ObjectIndex>,
     ) {
-        self.hovered_terrain_node = None;
+        self.hovered_terrain_node = self
+            .mouse_world
+            .and_then(|world| self.terrain_node_hit(world, selected));
         for td in self.terrain_data.iter() {
             if selected.contains(&td.object_index) && td.curve_world_verts.len() >= 2 {
                 let (tdx, tdy) = self.terrain_drag_offset(td.object_index);
@@ -321,28 +346,6 @@ impl LevelRenderer {
 
                 // Node handles: draw small squares at each curve node position
                 const NODE_RADIUS: f32 = 4.0;
-                const HOVER_RADIUS: f32 = 8.0;
-
-                // Find hovered node (closest within threshold)
-                if let Some(mouse_w) = self.mouse_world {
-                    let mouse_wx = mouse_w.x - tdx;
-                    let mouse_wy = mouse_w.y - tdy;
-                    let threshold = HOVER_RADIUS / self.camera.zoom;
-                    let mut best_dist = threshold;
-                    let mut best_idx = None;
-                    for (i, &(nx, ny)) in td.curve_world_verts.iter().enumerate() {
-                        let dx = nx - mouse_wx;
-                        let dy = ny - mouse_wy;
-                        let dist = (dx * dx + dy * dy).sqrt();
-                        if dist < best_dist {
-                            best_dist = dist;
-                            best_idx = Some(i);
-                        }
-                    }
-                    if let Some(idx) = best_idx {
-                        self.hovered_terrain_node = Some((td.object_index, idx));
-                    }
-                }
 
                 for (i, &pt) in screen_pts.iter().enumerate() {
                     let is_hovered = self.hovered_terrain_node == Some((td.object_index, i));
@@ -378,13 +381,13 @@ impl LevelRenderer {
         }
     }
 
-    /// Draw HUD overlays: origin axes, physics ground, level bounds, zoom info.
+    /// Draw HUD overlays: origin axes, physics ground, level bounds.
     pub(super) fn draw_hud(
         &self,
         painter: &crate::gpu2d::Painter,
         rect: crate::gpu2d::Rect,
         canvas_center: crate::gpu2d::Vec2,
-        tr: &'static crate::i18n::locale::I18n,
+        tr: &badpiggies_editor_core::renderer_protocol::ViewportLabels,
     ) {
         // Origin axes
         let origin = self
@@ -443,7 +446,7 @@ impl LevelRenderer {
                 painter.text(
                     crate::gpu2d::pos2(right_x - 8.0, gy - 14.0),
                     crate::gpu2d::Align2::RIGHT_TOP,
-                    tr.get("menu_physics_ground"),
+                    &tr.ground,
                     crate::gpu2d::FontId::proportional(11.0),
                     crate::gpu2d::Color32::from_rgba_unmultiplied(255, 165, 0, 200),
                 );
@@ -453,7 +456,7 @@ impl LevelRenderer {
         // Editable bounds overlays (drawn on top of everything)
         let draw_bounds = |target: crate::renderer::BoundsEditTarget,
                            vals: [f32; 4],
-                           label_key: &str,
+                           label: &str,
                            base_color: crate::gpu2d::Color32| {
             let [tl_x, tl_y, w, h] = vals;
             let p_tl = self
@@ -550,7 +553,7 @@ impl LevelRenderer {
             painter.text(
                 crate::gpu2d::pos2(bounds_rect.left() + 4.0, bounds_rect.top() - 16.0),
                 crate::gpu2d::Align2::LEFT_TOP,
-                tr.get(label_key),
+                label,
                 crate::gpu2d::FontId::proportional(11.0),
                 color,
             );
@@ -595,7 +598,7 @@ impl LevelRenderer {
                     draw_bounds(
                         crate::renderer::BoundsEditTarget::CameraLimits,
                         vals,
-                        "prop_camera_limits",
+                        &tr.camera_limits,
                         crate::gpu2d::Color32::from_rgba_unmultiplied(255, 200, 0, 180),
                     );
                 }
@@ -603,7 +606,7 @@ impl LevelRenderer {
                     draw_bounds(
                         crate::renderer::BoundsEditTarget::ConstructionView,
                         vals,
-                        "prop_build_view_bounds",
+                        &tr.build_view_bounds,
                         crate::gpu2d::Color32::from_rgba_unmultiplied(90, 230, 120, 180),
                     );
                 }
@@ -661,7 +664,7 @@ impl LevelRenderer {
                     draw_bounds(
                         crate::renderer::BoundsEditTarget::InitialView,
                         vals,
-                        "prop_goal_area_view",
+                        &tr.goal_area_view,
                         crate::gpu2d::Color32::from_rgba_unmultiplied(90, 195, 255, 180),
                     );
                 }
@@ -669,7 +672,7 @@ impl LevelRenderer {
                     draw_bounds(
                         crate::renderer::BoundsEditTarget::CameraLimits,
                         vals,
-                        "prop_camera_limits",
+                        &tr.camera_limits,
                         crate::gpu2d::Color32::from_rgba_unmultiplied(255, 200, 0, 180),
                     );
                 }
@@ -677,7 +680,7 @@ impl LevelRenderer {
                     draw_bounds(
                         crate::renderer::BoundsEditTarget::ConstructionView,
                         vals,
-                        "prop_build_view_bounds",
+                        &tr.build_view_bounds,
                         crate::gpu2d::Color32::from_rgba_unmultiplied(90, 230, 120, 180),
                     );
                 }
@@ -749,7 +752,7 @@ impl LevelRenderer {
                             1.0,
                             crate::gpu2d::Color32::from_rgba_unmultiplied(20, 70, 90, 220),
                         ),
-                        &tr.get("prop_goal_area_view"),
+                        &tr.goal_area_view,
                     );
                     draw_route_node(
                         painter,
@@ -784,25 +787,6 @@ impl LevelRenderer {
                 }
             }
         }
-
-        // Zoom + theme info
-        let theme_label = self
-            .bg_theme
-            .map(|s| s.to_owned())
-            .unwrap_or_else(|| tr.get("hud_unknown_theme"));
-        painter.text(
-            rect.right_top() + crate::gpu2d::vec2(-8.0, 8.0),
-            crate::gpu2d::Align2::RIGHT_TOP,
-            format!(
-                "{}: {:.1}x  {}: {}",
-                tr.get("hud_zoom"),
-                self.camera.zoom,
-                tr.get("hud_theme"),
-                theme_label
-            ),
-            crate::gpu2d::FontId::proportional(12.0),
-            crate::gpu2d::Color32::from_rgb(150, 150, 150),
-        );
     }
 
     /// Lazy-load atlas textures (only attempt once per atlas).

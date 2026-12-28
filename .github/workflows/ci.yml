@@ -19,21 +19,20 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
 
-      - name: Install Linux WebView dependencies
+      - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
             pkg-config \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
+            libgtk-4-dev \
             libxdo-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
@@ -42,7 +41,7 @@ jobs:
             libwayland-dev
 
       - name: Cache Cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -64,20 +63,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   web:
-    name: WASM And Dioxus Web
+    name: Native Shell Web
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
+          components: clippy,llvm-tools-preview
 
       - name: Cache Cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -92,16 +91,6 @@ jobs:
       - name: Clippy WASM workspace
         run: cargo clippy --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-      - name: Install Web build tools
-        run: |
-          cargo install dioxus-cli --version 0.7.9 --locked
-          cargo install wasm-pack --version 0.15.0 --locked
-
-      - name: Build worker
-        run: ./scripts/build-web-worker.sh
-
-      - name: Build renderer
-        run: ./scripts/build-web-renderer.sh
-
-      - name: Build Dioxus Web release
-        run: dx build --platform web --package badpiggies-editor-app --release --debug-symbols=false
+      - uses: ./.github/actions/install-nsh
+      - name: Package Native Shell Web with both workers
+        run: ./scripts/package-nsh-web.sh

@@ -17,138 +17,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Native binaries use the in-process wgpu renderer and bundle runtime assets.
   build_native:
-    name: Build Native (${{ matrix.artifact }})
+    name: Native Shell (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            artifact: badpiggies-editor-linux-x86_64
-            binary: badpiggies-editor
-            package_deb: true
-          - os: ubuntu-24.04-arm
-            artifact: badpiggies-editor-linux-aarch64
-            binary: badpiggies-editor
-            package_deb: true
-          - os: macos-15
-            artifact: badpiggies-editor-macos-aarch64
-            binary: badpiggies-editor
-            package_app: true
-          - os: windows-2025-vs2026
-            artifact: badpiggies-editor-windows-x86_64
-            binary: badpiggies-editor.exe
-            package_zip: true
-          - os: windows-11-arm
-            artifact: badpiggies-editor-windows-aarch64
-            binary: badpiggies-editor.exe
-            package_zip: true
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025-vs2026, windows-11-arm]
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-nsh
+        with:
+          desktop: 'true'
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux WebView dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y \
-            dpkg-dev \
-            pkg-config \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libwayland-dev
-
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Cache Native Shell builds
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: native-release-${{ matrix.artifact }}-cargo-${{ hashFiles('**/Cargo.lock', 'crates/renderer/**', 'app/assets/data/Bad-Piggies-2.3.6-Unity-Windows.unitypackage') }}
-          restore-keys: native-release-${{ matrix.artifact }}-cargo-
+            app/target
+          key: nsh-release-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'app/nsh.json', '.github/actions/install-nsh/action.yml') }}
+          restore-keys: nsh-release-${{ matrix.os }}-
 
-      - name: Build release binary
-        run: cargo build --release --package badpiggies-editor-app --bin badpiggies-editor
+      - name: Package and verify the desktop app with Native Shell
+        shell: bash
+        run: ./scripts/package-nsh-native.sh "$GITHUB_REF_NAME"
 
-      - name: Install cargo-bundle
-        if: matrix.package_app == true || matrix.package_deb == true
-        run: cargo install cargo-bundle --locked --version 0.10.0
-
-      - name: Build macOS app bundle
-        if: matrix.package_app == true
-        run: cargo bundle --release --format osx --package badpiggies-editor-app
-
-      - name: Package macOS app bundle
-        if: matrix.package_app == true
-        run: |
-          APP_PATH=$(find target/release/bundle/osx -maxdepth 1 -name '*.app' -print -quit)
-          test -n "$APP_PATH"
-          rm -rf "$APP_PATH/Contents/Resources/assets"
-          mkdir -p "$APP_PATH/Contents/Resources"
-          cp -R app/assets "$APP_PATH/Contents/Resources/assets"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "${{ matrix.artifact }}-app-${{ github.ref_name }}.zip"
-
-      - name: Build Debian package
-        if: matrix.package_deb == true
-        run: cargo bundle --release --format deb --package badpiggies-editor-app
-
-      - name: Package Debian bundle artifact
-        if: matrix.package_deb == true
-        run: |
-          DEB_PATH=$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
-          test -n "$DEB_PATH"
-          DEB_FILE="${{ matrix.artifact }}-${{ github.ref_name }}.deb"
-          cp "$DEB_PATH" "$DEB_FILE"
-          zip -r "${{ matrix.artifact }}-${{ github.ref_name }}-deb.zip" "$DEB_FILE" app/assets
-
-      - name: Package binary (Unix)
-        if: matrix.package_zip == true && runner.os != 'Windows'
-        run: |
-          cp target/release/${{ matrix.binary }} ${{ matrix.binary }}
-          cp -R app/assets assets
-          zip -r ${{ matrix.artifact }}-${{ github.ref_name }}.zip ${{ matrix.binary }} assets
-
-      - name: Package binary (Windows)
-        if: matrix.package_zip == true && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Copy-Item target/release/${{ matrix.binary }} ${{ matrix.binary }}
-          Copy-Item -Recurse app/assets assets
-          Compress-Archive -Path @("${{ matrix.binary }}", "assets") -DestinationPath "${{ matrix.artifact }}-${{ github.ref_name }}.zip"
-
-      - name: Upload binary artifact
-        if: matrix.package_zip == true
+      - name: Upload desktop package
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}-${{ github.ref_name }}.zip
-
-      - name: Upload macOS app artifact
-        if: matrix.package_app == true
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact }}-app
-          path: ${{ matrix.artifact }}-app-${{ github.ref_name }}.zip
-
-      - name: Upload Debian artifact
-        if: matrix.package_deb == true
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact }}-deb
-          path: ${{ matrix.artifact }}-${{ github.ref_name }}-deb.zip
+          name: badpiggies-editor-${{ runner.os }}-${{ runner.arch }}
+          path: target/nsh-native/*-${{ github.ref_name }}.${{ runner.os == 'Linux' && 'tar.gz' || 'zip' }}
+          if-no-files-found: error
+          compression-level: 0
 
   # WASM + Pages artifact.
   build_wasm:
@@ -157,15 +62,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust stable + wasm32 target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: llvm-tools-preview
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -174,37 +80,26 @@ jobs:
           key: wasm-release-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'app/assets/data/Bad-Piggies-2.3.6-Unity-Windows.unitypackage') }}
           restore-keys: wasm-release-${{ runner.os }}-cargo-
 
-      - name: Install Web build tools
-        run: |
-          cargo install dioxus-cli --version 0.7.9 --locked
-          cargo install wasm-pack --version 0.15.0 --locked
-
-      - name: Build Web Worker
-        run: ./scripts/build-web-worker.sh
-
-      - name: Build Web Renderer
-        run: ./scripts/build-web-renderer.sh
+      - uses: ./.github/actions/install-nsh
 
       - name: Build WASM site
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
-          REPO_NAME="${GITHUB_REPOSITORY#*/}"
-          dx build \
-            --platform web \
-            --package badpiggies-editor-app \
-            --release \
-            --debug-symbols=false \
-            --base-path "/${REPO_NAME}/"
+          ./scripts/package-nsh-web.sh "$RELEASE_TAG"
           rm -rf dist
-          cp -R target/dx/badpiggies-editor/release/web/public dist
+          cp -R "target/nsh-web/Bad Piggies Editor" dist
 
       - name: Package web artifact
-        run: zip -r badpiggies-editor-web-${{ github.ref_name }}.zip dist
+        run: zip -r "badpiggies-editor-web-$GITHUB_REF_NAME.zip" dist
 
       - name: Upload web artifact
         uses: actions/upload-artifact@v7
         with:
           name: badpiggies-editor-web
           path: badpiggies-editor-web-${{ github.ref_name }}.zip
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
@@ -219,16 +114,20 @@ jobs:
     needs: [build_native, build_wasm]
 
     steps:
-      - name: Download all artifacts
+      - name: Download release packages
         uses: actions/download-artifact@v8
         with:
+          pattern: badpiggies-editor-*
           path: artifacts
           merge-multiple: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          files: artifacts/**/*.zip
+          files: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+          fail_on_unmatched_files: true
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
 

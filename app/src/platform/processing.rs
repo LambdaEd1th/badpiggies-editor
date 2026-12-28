@@ -23,7 +23,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{MessageEvent, Worker, WorkerOptions, WorkerType};
 
 #[cfg(target_arch = "wasm32")]
-const PROCESSING_WORKER_VERSION: &str = "20260722-pages-path-1";
+const PROCESSING_WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_arch = "wasm32")]
 struct PendingRequest {
@@ -140,11 +140,8 @@ impl WorkerClient {
 
 #[cfg(target_arch = "wasm32")]
 fn processing_worker_url() -> String {
-    let asset_root = crate::app_view::APP_ASSETS.to_string();
-    format!(
-        "{}/worker/badpiggies-worker.js?v={PROCESSING_WORKER_VERSION}",
-        asset_root.trim_end_matches('/')
-    )
+    use super::runtime_assets::WEB_ASSETS;
+    format!("{WEB_ASSETS}/worker/badpiggies-worker.js?v={PROCESSING_WORKER_VERSION}")
 }
 
 #[cfg(target_arch = "wasm32")]

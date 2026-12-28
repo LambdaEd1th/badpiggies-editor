@@ -1,3 +1,3 @@
-//! Internationalization: Fluent-based locale bundle and language detection.
+//! Native Shell translations for the editor, including UI-independent lookups.
 
 pub mod locale;

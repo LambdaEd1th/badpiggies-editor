@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::domain::types::*;
+use crate::gpu2d::CursorIcon;
 
 use super::{BoundsHandle, CursorMode, DragMode, LevelRenderer, PreviewPlaybackState};
 
@@ -22,7 +23,7 @@ impl LevelRenderer {
         ui: &mut crate::gpu2d::Ui,
         selected: &BTreeSet<ObjectIndex>,
         cursor_mode: CursorMode,
-        tr: &'static crate::i18n::locale::I18n,
+        tr: &badpiggies_editor_core::renderer_protocol::ViewportLabels,
         _has_clipboard: bool,
     ) {
         let available = ui.available_size();
@@ -37,6 +38,9 @@ impl LevelRenderer {
 
         // Advance animation time (use stable_dt = measured frame interval, not predicted)
         self.time += ui.input(|i| i.stable_dt as f64);
+
+        // Draw every layer and calculate the readout with the same camera.
+        self.handle_interaction(ui, &response, canvas_center, rect, selected, cursor_mode);
 
         // Track mouse world position
         self.mouse_world = response
@@ -62,9 +66,6 @@ impl LevelRenderer {
         if self.show_grid_overlay && self.construction_grid.is_some() {
             self.draw_construction_grid_overlay(&painter, canvas_center, rect);
         }
-
-        // ── Interaction: drag, pan, click ──
-        self.handle_interaction(ui, &response, canvas_center, rect, selected, cursor_mode);
 
         // ── World transparent layer: collider terrain + sprites + wind ──
 
@@ -129,70 +130,42 @@ impl LevelRenderer {
         // Tool mode overlays (box-select rect, terrain draw preview)
         self.draw_tool_overlay(&painter, canvas_center, cursor_mode);
 
-        // Set cursor icon for overlay editing targets.
-        if self.route_node_dragging.is_some() {
-            ui.ctx().set_cursor_icon(crate::gpu2d::CursorIcon::Grabbing);
-        } else if self.route_node_hovered.is_some() {
-            ui.ctx().set_cursor_icon(crate::gpu2d::CursorIcon::Grab);
-        } else if let Some(handle) = self.bounds_hovered_handle {
-            let icon = match handle.handle {
-                BoundsHandle::Move => crate::gpu2d::CursorIcon::Grab,
-                BoundsHandle::Left | BoundsHandle::Right => {
-                    crate::gpu2d::CursorIcon::ResizeHorizontal
-                }
-                BoundsHandle::Top | BoundsHandle::Bottom => {
-                    crate::gpu2d::CursorIcon::ResizeVertical
-                }
-                BoundsHandle::TopLeft | BoundsHandle::BottomRight => {
-                    crate::gpu2d::CursorIcon::ResizeNwSe
-                }
-                BoundsHandle::TopRight | BoundsHandle::BottomLeft => {
-                    crate::gpu2d::CursorIcon::ResizeNeSw
-                }
-            };
-            ui.ctx().set_cursor_icon(icon);
-        }
-        if let Some(bounds_dragging) = self.bounds_dragging.as_ref() {
-            let icon = match bounds_dragging.handle {
-                BoundsHandle::Move => crate::gpu2d::CursorIcon::Grabbing,
-                BoundsHandle::Left | BoundsHandle::Right => {
-                    crate::gpu2d::CursorIcon::ResizeHorizontal
-                }
-                BoundsHandle::Top | BoundsHandle::Bottom => {
-                    crate::gpu2d::CursorIcon::ResizeVertical
-                }
-                BoundsHandle::TopLeft | BoundsHandle::BottomRight => {
-                    crate::gpu2d::CursorIcon::ResizeNwSe
-                }
-                BoundsHandle::TopRight | BoundsHandle::BottomLeft => {
-                    crate::gpu2d::CursorIcon::ResizeNeSw
-                }
-            };
-            ui.ctx().set_cursor_icon(icon);
-        } else if self
-            .dragging
+        let cursor = if let Some(handle) = self
+            .bounds_dragging
             .as_ref()
-            .and_then(|drag| match drag.mode {
-                DragMode::Scale { handle, .. } => Some(handle),
-                _ => None,
-            })
-            .map(|handle| {
-                ui.ctx().set_cursor_icon(Self::scale_handle_cursor(handle));
-            })
-            .is_some()
+            .map(|drag| drag.handle)
+            .or_else(|| self.bounds_hovered_handle.map(|hit| hit.handle))
         {
-        } else if self
-            .dragging
-            .as_ref()
-            .is_some_and(|drag| matches!(drag.mode, DragMode::Rotate { .. }))
+            match handle {
+                BoundsHandle::Move if self.bounds_dragging.is_some() => CursorIcon::Grabbing,
+                BoundsHandle::Move => CursorIcon::Grab,
+                BoundsHandle::Left | BoundsHandle::Right => CursorIcon::ResizeHorizontal,
+                BoundsHandle::Top | BoundsHandle::Bottom => CursorIcon::ResizeVertical,
+                BoundsHandle::TopLeft | BoundsHandle::BottomRight => CursorIcon::ResizeNwSe,
+                BoundsHandle::TopRight | BoundsHandle::BottomLeft => CursorIcon::ResizeNeSw,
+            }
+        } else if let Some(drag) = &self.dragging {
+            match drag.mode {
+                DragMode::Scale { handle, .. } => Self::scale_handle_cursor(handle),
+                DragMode::Move | DragMode::Rotate { .. } => CursorIcon::Grabbing,
+            }
+        } else if self.panning || self.node_dragging.is_some() || self.route_node_dragging.is_some()
         {
-            ui.ctx().set_cursor_icon(crate::gpu2d::CursorIcon::Grabbing);
+            CursorIcon::Grabbing
         } else if let Some(target) = self.hovered_scale_handle {
-            ui.ctx()
-                .set_cursor_icon(Self::scale_handle_cursor(target.kind));
-        } else if self.hovered_rotation_handle.is_some() {
-            ui.ctx().set_cursor_icon(crate::gpu2d::CursorIcon::Grab);
-        }
+            Self::scale_handle_cursor(target.kind)
+        } else if cursor_mode == CursorMode::Pan
+            || self.hovered_rotation_handle.is_some()
+            || self.route_node_hovered.is_some()
+            || (cursor_mode == CursorMode::Select && self.hovered_terrain_node.is_some())
+        {
+            CursorIcon::Grab
+        } else if cursor_mode == CursorMode::DrawTerrain {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Default
+        };
+        ui.ctx().set_cursor_icon(cursor);
 
         if self.has_ambient_animation
             || (self.preview_playback_state == PreviewPlaybackState::Play

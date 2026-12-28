@@ -1,7 +1,7 @@
 //! Parsers for decrypted Bad Piggies save file XML content.
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::error::{AppError, AppResult};
@@ -43,11 +43,12 @@ pub enum SaveData {
 }
 
 /// Helper: get a UTF-8 attribute value by name from a quick-xml `BytesStart`.
-fn attr_str(e: &quick_xml::events::BytesStart, name: &[u8]) -> Option<String> {
+fn attr_str(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
     e.attributes()
         .filter_map(|a| a.ok())
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| String::from_utf8(a.value.to_vec()).ok())
+        .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
+        .map(|value| value.into_owned())
 }
 
 /// Parse Progress.dat / Settings.xml XML.
@@ -57,12 +58,12 @@ pub fn parse_progress_xml(xml: &str) -> AppResult<Vec<ProgressEntry>> {
     loop {
         match reader.read_event() {
             Ok(Event::Empty(ref e) | Event::Start(ref e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_owned();
                 if tag == "data" {
                     continue;
                 }
-                let key = attr_str(e, b"key").unwrap_or_default();
-                let value = attr_str(e, b"value").unwrap_or_default();
+                let key = attr_str(e, "key").unwrap_or_default();
+                let value = attr_str(e, "value").unwrap_or_default();
                 entries.push(ProgressEntry {
                     key,
                     value_type: tag,
@@ -90,21 +91,19 @@ pub fn parse_contraption_xml(xml: &str) -> AppResult<Vec<ContraptionPart>> {
         match reader.read_event() {
             Ok(Event::Empty(ref e) | Event::Start(ref e)) => {
                 let tag = e.name();
-                if tag.as_ref() != b"ContraptionDatasetUnit" {
+                if tag.as_ref() != "ContraptionDatasetUnit" {
                     continue;
                 }
-                let x = attr_str(e, b"x").and_then(|v| v.parse().ok()).unwrap_or(0);
-                let y = attr_str(e, b"y").and_then(|v| v.parse().ok()).unwrap_or(0);
-                let part_type = attr_str(e, b"partType")
+                let x = attr_str(e, "x").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let y = attr_str(e, "y").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let part_type = attr_str(e, "partType")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
-                let custom_part_index = attr_str(e, b"customPartIndex")
+                let custom_part_index = attr_str(e, "customPartIndex")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
-                let rot = attr_str(e, b"rot")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let flipped = attr_str(e, b"flipped")
+                let rot = attr_str(e, "rot").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let flipped = attr_str(e, "flipped")
                     .map(|v| v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
                 parts.push(ContraptionPart {
@@ -137,17 +136,17 @@ pub fn parse_achievements_xml(xml: &str) -> AppResult<Vec<AchievementEntry>> {
         match reader.read_event() {
             Ok(Event::Empty(ref e) | Event::Start(ref e)) => {
                 let tag = e.name();
-                if tag.as_ref() != b"Achievement" {
+                if tag.as_ref() != "Achievement" {
                     continue;
                 }
-                let id = attr_str(e, b"id").unwrap_or_default();
-                let progress = attr_str(e, b"progress")
+                let id = attr_str(e, "id").unwrap_or_default();
+                let progress = attr_str(e, "progress")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0.0);
-                let completed = attr_str(e, b"completed")
+                let completed = attr_str(e, "completed")
                     .map(|v| v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
-                let synced = attr_str(e, b"synced")
+                let synced = attr_str(e, "synced")
                     .map(|v| v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
                 entries.push(AchievementEntry {
@@ -314,6 +313,16 @@ mod tests {
                 "</ContraptionDataset>"
             )
         );
+    }
+
+    #[test]
+    fn progress_attributes_are_decoded_once() {
+        let input = r#"<data><String key="a&amp;b" value="关卡 &quot;A&quot; &lt;1&gt;"/></data>"#;
+        let entries = parse_progress_xml(input).expect("parse escaped attributes");
+        assert_eq!(entries[0].key, "a&b");
+        assert_eq!(entries[0].value, r#"关卡 "A" <1>"#);
+        let xml = super::serialize_progress_xml(&entries);
+        assert_eq!(parse_progress_xml(&xml).unwrap(), entries);
     }
 
     #[test]

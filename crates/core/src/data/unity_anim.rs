@@ -142,9 +142,9 @@ pub fn load_clip(asset_key: &str) -> Option<UnityAnimationClip> {
     }
 }
 
-pub fn parse_clip(text: &str) -> Result<UnityAnimationClip, serde_yaml::Error> {
+pub fn parse_clip(text: &str) -> Result<UnityAnimationClip, yaml_serde::Error> {
     let sanitized = sanitize_unity_yaml(text);
-    let document: UnityAnimationDocument = serde_yaml::from_str(&sanitized)?;
+    let document: UnityAnimationDocument = yaml_serde::from_str(&sanitized)?;
     Ok(document.clip.into_runtime())
 }
 

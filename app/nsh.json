@@ -1,0 +1,28 @@
+{
+  "name": "Bad Piggies Editor",
+  "id": "io.github.lambdaed1th.badpiggies-editor",
+  "icon": "assets/ui/app-icon.png",
+  "version": "0.5.0",
+  "build": 1,
+  "nsh": "=0.11.1",
+  "rust": ".",
+  "root": "App",
+  "assets": ["assets/data", "assets/locales", "assets/shader", "assets/ui"],
+  "macos": { "infoPlist": { "LSApplicationCategoryType": "public.app-category.developer-tools" } },
+  "store": {
+    "summary": "Editor for Bad Piggies",
+    "description": "A cross-platform editor for Bad Piggies levels and save data, built with Native Shell and the shared wgpu renderer.",
+    "developer": "LambdaEd1th",
+    "license": "AGPL-3.0-or-later"
+  },
+  "web": { "host": "web/host.js" },
+  "window": { "restoreBounds": true, "defaultSize": { "width": 1440, "height": 900 } },
+  "capabilities": {
+    "application": true,
+    "host": ["logs.read", "logs.clear", "files.download"],
+    "openUrl": { "schemes": ["https"] },
+    "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 1 },
+    "picker": true,
+    "clipboard": true
+  }
+}

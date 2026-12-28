@@ -1,0 +1,72 @@
+name: Install Native Shell
+description: Install the pinned Native Shell SDK and the build tools for the target
+inputs:
+  desktop:
+    description: Install desktop dependencies instead of Web build tools
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # The descriptor links the desktop crate even for a Web package.
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        DESKTOP: ${{ inputs.desktop }}
+      run: |
+        packages=(pkg-config libgtk-4-dev clang)
+        if [[ "$DESKTOP" == true ]]; then
+          packages+=(libwebkitgtk-6.0-dev)
+        fi
+        sudo apt-get update -y
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+    - name: Install Native Shell Web build tools
+      if: inputs.desktop != 'true'
+      shell: bash
+      run: |
+        # NSH needs a matching CLI on PATH, outside wasm-pack's private cache.
+        bindgen="$(cargo pkgid --locked wasm-bindgen)"
+        cargo install wasm-bindgen-cli --version "${bindgen##*@}" --locked
+        cargo install wasm-pack --version 0.15.2 --locked
+
+    - name: Install and verify Native Shell SDK
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        version=0.11.1
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-ARM64)
+            archive=nsh-linux-arm64.tar.gz
+            sha=e5e0d2682134d42f060d3e081e18db92f96632b795269995d5ddeb85867a2e23 ;;
+          Linux-X64)
+            archive=nsh-linux-x86_64.tar.gz
+            sha=2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5 ;;
+          Windows-ARM64)
+            archive=nsh-windows-arm64.zip
+            sha=b78a87133f4de4ce191f59957b5bffda5e6de70e1ff722b3b099801c599d24d2 ;;
+          Windows-X64)
+            archive=nsh-windows-x86_64.zip
+            sha=1fd76c6694523373cdcc0e7fdc9c9c18d3e8d4e8bd88e7c925d0a51134435be6 ;;
+          macOS-ARM64)
+            archive=nsh-macos-arm64.tar.gz
+            sha=d9256eac09a4ace10a65efadf1b0251a7bd8da655676c7fa828d42bcad7ecbbd ;;
+          *) echo "::error::Unsupported NSH runner: $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+        curl -fsSL --retry 3 -o "$archive" "https://github.com/longbridge/nsh/releases/download/v$version/$archive"
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          echo "$sha  $archive" | shasum -a 256 -c -
+        else
+          echo "$sha  $archive" | sha256sum -c -
+        fi
+        sdk="$(mktemp -d "$PWD/nsh-sdk.XXXXXX")"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          unzip -q "$archive" -d "$sdk"
+          bin="$(cygpath -m "$sdk/nsh/bin/nsh.exe")"
+        else
+          tar -xzf "$archive" -C "$sdk"
+          bin="$sdk/nsh/bin/nsh"
+        fi
+        "$bin" --version
+        echo "NSH_CLI=$bin" >> "$GITHUB_ENV"

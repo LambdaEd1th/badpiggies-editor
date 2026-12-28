@@ -36,6 +36,8 @@ pub fn set_goal_animation_state(raw_text: &mut String, state: GoalAnimationState
 
     match state.override_value() {
         Some(value) => {
+            // The scene reader only sees fields inside components, never root strings.
+            nodes.retain(|node| !is_goal_animation_node(node));
             if let Some(node) = find_first_node_mut(&mut nodes, &is_goal_animation_node) {
                 node.value = Some(value.to_string());
             } else {
@@ -48,7 +50,18 @@ pub fn set_goal_animation_state(raw_text: &mut String, state: GoalAnimationState
                 if let Some(component) = find_first_node_mut(&mut nodes, &is_component_node) {
                     component.children.push(new_node);
                 } else {
-                    nodes.push(new_node);
+                    let component = OverrideNode {
+                        node_type: "Component".to_string(),
+                        name: "GoalArea".to_string(),
+                        value: None,
+                        children: vec![new_node],
+                    };
+                    match nodes.first_mut() {
+                        Some(root) if root.node_type == "GameObject" => {
+                            root.children.push(component)
+                        }
+                        _ => nodes.push(component),
+                    }
                 }
             }
         }
@@ -310,6 +323,26 @@ mod tests {
             parse_goal_animation_state(Some(&raw)),
             GoalAnimationState::Idle
         );
+    }
+
+    #[test]
+    fn goal_animation_round_trips_without_an_existing_component() {
+        for initial in [
+            "",
+            "GameObject GoalArea_01\n",
+            "GameObject GoalArea_01\nString bp_goalAnimation = \"Vanishing\"\n",
+        ] {
+            let mut raw = initial.to_owned();
+            set_goal_animation_state(&mut raw, GoalAnimationState::Vanishing);
+            assert_eq!(
+                parse_goal_animation_state(Some(&raw)),
+                GoalAnimationState::Vanishing,
+                "{raw}"
+            );
+            assert_eq!(raw.matches(GOAL_ANIMATION_OVERRIDE_NAME).count(), 1);
+            set_goal_animation_state(&mut raw, GoalAnimationState::Idle);
+            assert!(!raw.contains(GOAL_ANIMATION_OVERRIDE_NAME));
+        }
     }
 
     #[test]

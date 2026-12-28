@@ -3,7 +3,7 @@ use crate::editor_state::UnityBundleMode;
 use crate::i18n::locale::Language;
 use badpiggies_editor_core::domain::types::LevelObject;
 mod add_object;
-mod fields;
+pub(super) mod fields;
 mod inspector;
 mod logs;
 mod preferences;

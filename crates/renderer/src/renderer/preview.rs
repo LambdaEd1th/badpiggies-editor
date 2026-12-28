@@ -1,11 +1,80 @@
 use std::rc::Rc;
 
 use crate::domain::types::LevelData;
+use badpiggies_editor_core::renderer_protocol::CameraAction;
 
 use super::particles::{reset_fan_emitter_for_build, start_fan_emitter_for_play};
-use super::{LevelRenderer, PreviewPlaybackState, sprite_shader};
+use super::{Camera, LevelRenderer, PreviewPlaybackState, sprite_shader};
+
+pub(super) struct CameraTour {
+    original: Camera,
+    elapsed: f32,
+}
 
 impl LevelRenderer {
+    pub(crate) fn tour_seconds(&self) -> Option<f32> {
+        self.camera_tour.as_ref().map(|tour| tour.elapsed)
+    }
+
+    pub(crate) fn playing_camera_tour(&self) -> bool {
+        self.camera_tour.is_some()
+    }
+
+    pub(crate) fn stop_camera_tour(&mut self) {
+        self.focus_keyframe = None;
+        if let Some(tour) = self.camera_tour.take() {
+            self.camera = tour.original;
+        }
+    }
+
+    pub(crate) fn camera_action(&mut self, action: CameraAction) {
+        self.cancel_bounds_interactions();
+        self.stop_camera_tour();
+        match action {
+            CameraAction::Fit => self.fit_to_level(),
+            CameraAction::Focus(index) => self.focus_keyframe = Some(index),
+            CameraAction::Preview
+                if self
+                    .custom_preview_route
+                    .as_ref()
+                    .is_some_and(|route| route.control_points.len() >= 3) =>
+            {
+                self.camera_tour = Some(CameraTour {
+                    original: self.camera.clone(),
+                    elapsed: 0.,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn advance_camera(&mut self, height: f32, dt: f32) {
+        let Some(route) = self.custom_preview_route.as_ref() else {
+            return;
+        };
+        let point = if let Some(tour) = self.camera_tour.as_mut() {
+            if tour.elapsed > route.duration() + 0.4 {
+                self.stop_camera_tour();
+                return;
+            }
+            let point = route.sample(tour.elapsed);
+            tour.elapsed += dt.max(0.);
+            point
+        } else {
+            self.focus_keyframe
+                .take()
+                .and_then(|i| route.control_points.get(i).copied())
+        };
+        if let Some(point) = point
+            && point.position.iter().all(|v| v.is_finite())
+            && point.zoom.is_finite()
+            && point.zoom > 0.
+        {
+            self.camera.center = point.center();
+            self.camera.zoom = (height * 0.5 / point.zoom).clamp(2., 500.);
+        }
+    }
+
     fn sync_night_vision_state(&mut self) {
         self.contraption_has_night_vision = self.dark_level;
         if !self.dark_level {
@@ -18,6 +87,7 @@ impl LevelRenderer {
     }
 
     pub fn reload_level_preserving_preview_state(&mut self, level: &LevelData) {
+        self.stop_camera_tour();
         let camera = self.camera.clone();
         let preview_playback_state = self.preview_playback_state;
         let was_dark_level = self.dark_level;
@@ -135,9 +205,64 @@ mod tests {
     use crate::domain::types::{
         DataType, LevelData, LevelObject, PrefabInstance, PrefabOverrideData, Vec3,
     };
+    use crate::unity_runtime::components::{CameraPreview, camera_preview::CameraControlPoint};
 
     const LEVEL_MANAGER_DARK_OVERRIDE: &str =
         "GameObject LevelManager\n\tComponent LevelManager\n\t\tBoolean m_darkLevel = True\n";
+
+    #[test]
+    fn tour_uses_viewport_height_for_zoom_and_restores_the_camera() {
+        let mut renderer = LevelRenderer::new_for_test();
+        renderer.custom_preview_route = Some(CameraPreview {
+            animation_time: 4.,
+            control_points: vec![
+                CameraControlPoint {
+                    position: [-10., -2.],
+                    zoom: 10.,
+                },
+                CameraControlPoint {
+                    position: [5., 3.],
+                    zoom: 5.,
+                },
+                CameraControlPoint {
+                    position: [30., -8.],
+                    zoom: 6.,
+                },
+            ],
+            ..Default::default()
+        });
+        renderer.camera_action(CameraAction::Focus(2));
+        renderer.advance_camera(600., 0.);
+        assert_eq!(renderer.camera.center.x, 30.);
+        assert_eq!(renderer.camera.zoom, 50.);
+        for manual in [true, false] {
+            renderer.camera_action(CameraAction::Preview);
+            renderer.advance_camera(600., 2.);
+            assert_eq!(renderer.camera.center.x, -10.);
+            assert_eq!(renderer.camera.zoom, 30.);
+            renderer.advance_camera(600., 2.);
+            assert_eq!(renderer.camera.center.y, 3.);
+            assert_eq!(renderer.camera.zoom, 60.);
+            assert!(renderer.playing_camera_tour());
+            if manual {
+                renderer.camera_action(CameraAction::Stop);
+            } else {
+                renderer.advance_camera(600., 0.5);
+                renderer.advance_camera(600., 0.1);
+            }
+            assert!(!renderer.playing_camera_tour());
+            assert_eq!(renderer.camera.center.x, 30.);
+            assert_eq!(renderer.camera.zoom, 50.);
+        }
+        renderer
+            .custom_preview_route
+            .as_mut()
+            .unwrap()
+            .control_points
+            .pop();
+        renderer.camera_action(CameraAction::Preview);
+        assert!(!renderer.playing_camera_tour());
+    }
 
     fn dark_level() -> LevelData {
         LevelData {

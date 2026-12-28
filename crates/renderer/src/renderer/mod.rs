@@ -224,7 +224,7 @@ pub struct LevelRenderer {
     pub bounds_hovered_handle: Option<BoundsHandleHit>,
     /// Active preview-route node drag state.
     route_node_dragging: Option<RouteNodeDragState>,
-    /// Completed preview-route node drag result (sandbox CameraPreview only).
+    /// Completed drag of an authored CameraPreview keyframe.
     pub route_node_drag_result: Option<RouteNodeDragResult>,
     /// Which preview-route node is currently hovered.
     route_node_hovered: Option<RouteNodeTarget>,
@@ -257,9 +257,11 @@ pub struct LevelRenderer {
     pub construction_view_bounds: Option<[f32; 4]>,
     /// Whether to show and edit the preview route overlay.
     pub show_preview_route: bool,
-    /// Pre-serialised camera route control points (sandbox levels only).
-    /// `None` for normal levels — they use the 3-point derived route instead.
-    pub custom_preview_route: Option<Vec<crate::domain::types::Vec2>>,
+    /// Authored tours take precedence over the three derived bounds.
+    pub custom_preview_route: Option<crate::unity_runtime::components::CameraPreview>,
+    pub selected_keyframe: Option<usize>,
+    camera_tour: Option<preview::CameraTour>,
+    focus_keyframe: Option<usize>,
     /// Whether to show terrain fill triangulation wireframe.
     pub show_terrain_tris: bool,
     /// Pre-computed lit area polygons (world-space vertices for each LitArea).

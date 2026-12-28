@@ -112,9 +112,36 @@ pub async fn import_save_xml(state: Signal<EditorState>, name: String, bytes: Ve
     load_parsed_save(state, name, xml, file_type).await;
 }
 
+pub(super) fn import_reference(state: Signal<EditorState>, name: String, bytes: &[u8]) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use nsh_core::image::header;
+
+    state.update(|s| {
+        if !s.active().is_level() || s.active().is_workspace_placeholder() {
+            s.active_mut().status = s.t().get("reference_no_level");
+            return;
+        }
+        if bytes.len() <= 20 * 1024 * 1024
+            && let Some(mime @ ("image/png" | "image/jpeg" | "image/webp")) = header::sniff(bytes)
+            && let Some((w, h)) = header::read_size(bytes)
+            && (1..=40_000_000).contains(&(u64::from(w) * u64::from(h)))
+        {
+            let src = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+            s.add_reference(name, src.into(), [w, h], s.viewport);
+        } else {
+            s.active_mut().status = s.t().get("reference_invalid");
+        }
+    });
+}
+
 pub async fn import_auto(state: Signal<EditorState>, name: String, bytes: Vec<u8>) {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".unity3d") {
+    if matches!(
+        lower.rsplit('.').next(),
+        Some("png" | "jpg" | "jpeg" | "webp")
+    ) {
+        import_reference(state, name, &bytes);
+    } else if lower.ends_with(".unity3d") {
         open_unity_bundle(state, name, bytes, UnityBundleMode::ExtractLevels).await;
     } else if lower.ends_with(".assets") {
         open_unity_assets_file(state, name, bytes, UnityBundleMode::ExtractLevels).await;
@@ -242,7 +269,23 @@ pub fn extract_unity_levels(state: Signal<EditorState>) {
     }));
 }
 
+pub(super) fn camera_ready(state: Signal<EditorState>) -> bool {
+    if state.with_untracked(EditorState::can_export_camera) {
+        return true;
+    }
+    state.update(|s| {
+        if !s.show_preview_route {
+            s.toggle_camera_panel();
+        }
+        s.active_mut().status = s.t().get("camera_minimum");
+    });
+    false
+}
+
 pub fn replace_unity_level(state: Signal<EditorState>) {
+    if !camera_ready(state) {
+        return;
+    }
     drop(spawn(async move {
         let Some((revision, level, source, asset_name, asset_bytes, entry)) =
             state.with_untracked(|editor| {
@@ -317,6 +360,9 @@ pub fn replace_unity_level(state: Signal<EditorState>) {
 }
 
 pub fn export_level(state: Signal<EditorState>, format: LevelFormat) {
+    if format == LevelFormat::Bytes && !camera_ready(state) {
+        return;
+    }
     drop(spawn(async move {
         let Some((revision, level, file_name)) = state.with_untracked(|s| {
             let tab = s.active();

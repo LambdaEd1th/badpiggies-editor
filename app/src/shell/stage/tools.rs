@@ -31,9 +31,20 @@ fn segment(
 }
 
 pub(super) fn editing(state: Model, p: Palette, t: &'static I18n) -> impl IntoElement {
-    let mode = computed(move || state.with(|s| s.show_tools.then_some(s.cursor_mode)));
+    let mode = computed(move || {
+        state.with(|s| {
+            (s.show_tools && s.camera.tour_seconds.is_none()).then_some((
+                s.cursor_mode,
+                s.show_references,
+                s.show_preview_route,
+                s.viewport[0] < 362.,
+            ))
+        })
+    });
     dynamic(move || {
-        let current = mode.get()?;
+        let (current, images, route, compact) = mode.get()?;
+        let draw = current == CursorModeState::DrawTerrain;
+        let size = if compact && !draw { 34. } else { 42. };
         let mut row = nsh_base::toolbar()
             .accessibility_label(t.get("tool_aria_editor"))
             .gap(px(3.))
@@ -59,24 +70,54 @@ pub(super) fn editing(state: Model, p: Palette, t: &'static I18n) -> impl IntoEl
             ),
             (CursorModeState::Pan, "tool_pan", "H", Lucide::Hand),
         ] {
-            row = row.child(tool_button(
+            row = row.child(icon_button(
                 p,
                 icon,
                 format!("{} ({shortcut})", t.get(key)),
+                size,
                 mode == current,
+                true,
                 move || state.update(|s| s.cursor_mode = mode),
             ));
         }
         let mobile = window().width.0 <= 900.;
         let offset = if mobile { 8. } else { 12. };
-        row = row.child(tool_button(
+        row = row.child(icon_button(
             p,
             Lucide::Scan,
             t.get("menu_fit_view"),
+            size,
             false,
+            true,
             move || state.update(EditorState::fit_view),
         ));
-        let draw = current == CursorModeState::DrawTerrain;
+        if !draw {
+            row = row
+                .child(
+                    icon_button(
+                        p,
+                        Lucide::Images,
+                        t.get("reference_images"),
+                        size,
+                        images,
+                        true,
+                        move || state.update(EditorState::toggle_reference_panel),
+                    )
+                    .test_id("toggle-references"),
+                )
+                .child(
+                    icon_button(
+                        p,
+                        Lucide::Route,
+                        t.get("camera_keyframes"),
+                        size,
+                        route,
+                        true,
+                        move || state.update(EditorState::toggle_camera_panel),
+                    )
+                    .test_id("toggle-keyframes"),
+                );
+        }
         let mut panel = p
             .floating(if draw { 24. } else { 28. })
             .absolute()
@@ -240,7 +281,7 @@ fn terrain_options(state: Model, p: Palette, t: &'static I18n) -> View {
 pub(super) fn preview(state: Model, p: Palette, t: &'static I18n) -> impl IntoElement {
     let mode = computed(move || {
         state.with(|s| {
-            s.show_preview_controls
+            (s.show_preview_controls && s.camera.tour_seconds.is_none())
                 .then_some((s.preview_state, s.night_vision))
         })
     });

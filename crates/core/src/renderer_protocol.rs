@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraAction {
+    #[default]
+    Fit,
+    Focus(usize),
+    Preview,
+    Stop,
+}
+
 /// Ready-to-draw labels supplied by the editor in scene and view updates.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewportLabels {

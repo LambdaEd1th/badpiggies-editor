@@ -6,6 +6,7 @@ enum ImportKind {
     Auto,
     Level,
     LevelText,
+    Reference,
     Save,
     SaveXml,
     UnityExtract,
@@ -20,6 +21,7 @@ impl ImportKind {
             Self::Auto => "document_types",
             Self::Level => "filter_level_files",
             Self::LevelText => "filter_level_text_files",
+            Self::Reference => "menu_import_reference",
             Self::Save => "filter_save_files",
             Self::SaveXml => "filter_save_xml",
             Self::UnityExtract | Self::UnityReplace => "filter_unity3d_files",
@@ -42,6 +44,7 @@ impl ImportKind {
             ],
             Self::Level => &["bytes"],
             Self::LevelText => &["yaml", "yml", "toml"],
+            Self::Reference => &["png", "jpg", "jpeg", "webp"],
             Self::Save => &["dat", "contraption", "xml"],
             Self::SaveXml => &["xml"],
             Self::UnityExtract | Self::UnityReplace => &["unity3d"],
@@ -57,6 +60,7 @@ async fn import_picked_file(state: Model, kind: ImportKind, name: String, bytes:
     state.update(|s| s.menu_open = None);
     match kind {
         ImportKind::Auto => files::import_auto(state, name, bytes).await,
+        ImportKind::Reference => files::import_reference(state, name, &bytes),
         ImportKind::Level | ImportKind::LevelText => files::import_level(state, name, bytes).await,
         ImportKind::Save => files::import_save(state, name, bytes).await,
         ImportKind::SaveXml => files::import_save_xml(state, name, bytes).await,
@@ -77,6 +81,10 @@ async fn import_picked_file(state: Model, kind: ImportKind, name: String, bytes:
 
 pub(super) fn open_file(state: Model) {
     open_import_dialog(state, ImportKind::Auto);
+}
+
+pub(super) fn open_reference(state: Model) {
+    open_import_dialog(state, ImportKind::Reference);
 }
 
 async fn pick_document(
@@ -125,6 +133,14 @@ async fn pick_document(
 }
 
 fn open_import_dialog(state: Model, kind: ImportKind) {
+    if matches!(
+        kind,
+        ImportKind::UnityReplace | ImportKind::UnityAssetsReplace
+    ) && !files::camera_ready(state)
+    {
+        return;
+    }
+    let revision = state.with_untracked(|s| s.active().revision);
     let filter = nsh_core::file_dialog::FileFilter::new(
         state.with_untracked(|s| s.t().get(kind.filter_key())),
         kind.extensions().iter().copied(),
@@ -137,6 +153,9 @@ fn open_import_dialog(state: Model, kind: ImportKind) {
         )
         .await
         {
+            Ok(Some(_))
+                if kind == ImportKind::Reference
+                    && state.with_untracked(|s| s.active().revision != revision) => {}
             Ok(Some((name, bytes))) => import_picked_file(state, kind, name, bytes).await,
             Ok(None) => {}
             Err(e) => state.update(|s| s.active_mut().status = e),
@@ -209,6 +228,14 @@ fn commands(s: &EditorState, menu: &str) -> Vec<Command> {
             add("menu_import_text", Lucide::FileText, true, |m| {
                 open_import_dialog(m, ImportKind::LevelText)
             });
+            if level {
+                add(
+                    "menu_import_reference",
+                    Lucide::ImagePlus,
+                    true,
+                    open_reference,
+                );
+            }
             add("menu_open_save", Lucide::Save, true, |m| {
                 open_import_dialog(m, ImportKind::Save)
             });
@@ -332,7 +359,20 @@ fn commands(s: &EditorState, menu: &str) -> Vec<Command> {
             toggle!("menu_dark_overlay", Moon, show_dark_overlay);
             toggle!("menu_physics_ground", Mountain, show_ground);
             toggle!("menu_terrain_tris", Triangle, show_terrain_triangles);
-            toggle!("menu_preview_route", Route, show_preview_route);
+            list.push(Command {
+                key: "menu_preview_route",
+                icon: Lucide::Route,
+                enabled: true,
+                checked: Some(s.show_preview_route),
+                run: |m| m.update(EditorState::toggle_camera_panel),
+            });
+            list.push(Command {
+                key: "reference_images",
+                icon: Lucide::Images,
+                enabled: true,
+                checked: Some(s.show_references),
+                run: |m| m.update(EditorState::toggle_reference_panel),
+            });
         }
         "settings" => {
             add("settings_title", Lucide::Settings, true, |m| {

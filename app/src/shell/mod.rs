@@ -305,6 +305,7 @@ fn toolbar(state: Model, p: Palette, t: &'static I18n, mobile: bool) -> impl Int
                     s.show_ground,
                     s.show_terrain_triangles,
                     s.show_preview_route,
+                    s.show_references,
                 ],
             )
         })

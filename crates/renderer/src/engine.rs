@@ -9,7 +9,7 @@ use crate::renderer::{
     BoundsEditTarget, CanvasContextAction, CursorMode, LevelRenderer, NodeEditAction,
     PreviewPlaybackState, TerrainDrawMode, TerrainPresetShape,
 };
-use badpiggies_editor_core::renderer_protocol::ViewportLabels;
+use badpiggies_editor_core::renderer_protocol::{CameraAction, ViewportLabels};
 
 #[derive(Deserialize)]
 pub struct ScenePayload {
@@ -62,6 +62,10 @@ pub struct ViewPayload {
     pub has_clipboard: bool,
     #[serde(default)]
     pub camera_command: u64,
+    #[serde(default)]
+    pub camera_action: CameraAction,
+    #[serde(default)]
+    pub selected_keyframe: Option<usize>,
 }
 
 const fn default_true() -> bool {
@@ -130,6 +134,7 @@ pub enum RendererEvent {
         y: f32,
         zoom: f32,
         theme: Option<&'static str>,
+        tour_seconds: Option<f32>,
     },
     PointerWorld {
         x: Option<f32>,
@@ -152,6 +157,14 @@ pub enum RendererEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+struct CameraReading {
+    center: Vec2,
+    zoom: f32,
+    theme: Option<&'static str>,
+    tour_seconds: Option<f32>,
+}
+
 pub(crate) struct RendererApp {
     labels: ViewportLabels,
     renderer: LevelRenderer,
@@ -162,7 +175,7 @@ pub(crate) struct RendererApp {
     cursor_mode: CursorMode,
     has_clipboard: bool,
     camera_command: u64,
-    last_emitted_camera: Option<(f32, f32, f32, Option<&'static str>)>,
+    last_emitted_camera: Option<CameraReading>,
     last_emitted_pointer_world: Option<(i64, i64)>,
     events: Vec<RendererEvent>,
 }
@@ -199,6 +212,10 @@ impl RendererApp {
         let next_key = (scene.document_key, scene.revision);
         let level_changed = self.level_key.as_ref() != Some(&next_key);
         if level_changed {
+            if !same_document {
+                // Do not replay the previous tab's command when mounting a viewport.
+                self.camera_command = scene.view.camera_command;
+            }
             self.renderer.set_level_key(&scene.file_name);
             if let Some(level) = scene.level.as_ref() {
                 if same_document {
@@ -226,6 +243,10 @@ impl RendererApp {
         self.renderer.show_ground = view.ground;
         self.renderer.show_terrain_tris = view.terrain_triangles;
         self.renderer.show_preview_route = view.preview_route;
+        self.renderer.selected_keyframe = view.selected_keyframe;
+        if !view.preview_route {
+            self.renderer.stop_camera_tour();
+        }
         self.cursor_mode = match view.cursor_mode.as_str() {
             "box_select" => CursorMode::BoxSelect,
             "draw_terrain" => CursorMode::DrawTerrain,
@@ -280,8 +301,8 @@ impl RendererApp {
         }
         self.has_clipboard = view.has_clipboard;
 
-        if view.camera_command > self.camera_command {
-            self.renderer.fit_to_level();
+        if view.camera_command != self.camera_command {
+            self.renderer.camera_action(view.camera_action);
             self.camera_command = view.camera_command;
         }
         self.emit_camera_if_changed();
@@ -331,24 +352,26 @@ impl RendererApp {
 
     fn emit_camera_if_changed(&mut self) {
         let camera = &self.renderer.camera;
-        let next = (
-            camera.center.x,
-            camera.center.y,
-            camera.zoom,
-            self.renderer.bg_theme,
-        );
+        let next = CameraReading {
+            center: camera.center,
+            zoom: camera.zoom,
+            theme: self.renderer.bg_theme,
+            tour_seconds: self.renderer.tour_seconds(),
+        };
         if self.last_emitted_camera.is_none_or(|last| {
-            (next.0 - last.0).abs() > 0.0001
-                || (next.1 - last.1).abs() > 0.0001
-                || (next.2 - last.2).abs() > 0.0001
-                || next.3 != last.3
+            (next.center.x - last.center.x).abs() > 0.0001
+                || (next.center.y - last.center.y).abs() > 0.0001
+                || (next.zoom - last.zoom).abs() > 0.0001
+                || next.theme != last.theme
+                || next.tour_seconds != last.tour_seconds
         }) {
             self.last_emitted_camera = Some(next);
             self.events.push(RendererEvent::Camera {
-                x: next.0,
-                y: next.1,
-                zoom: next.2,
-                theme: next.3,
+                x: next.center.x,
+                y: next.center.y,
+                zoom: next.zoom,
+                theme: next.theme,
+                tour_seconds: next.tour_seconds,
             });
         }
     }

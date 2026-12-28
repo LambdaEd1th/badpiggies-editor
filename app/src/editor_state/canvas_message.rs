@@ -66,6 +66,7 @@ pub(crate) enum CanvasMessage {
         has_clipboard: bool,
     },
     Camera {
+        tour_seconds: Option<f32>,
         x: f32,
         y: f32,
         zoom: f32,

@@ -37,7 +37,9 @@ impl LevelRenderer {
         self.context_menu_just_opened = false;
 
         // Advance animation time (use stable_dt = measured frame interval, not predicted)
-        self.time += ui.input(|i| i.stable_dt as f64);
+        let dt = ui.input(|i| i.stable_dt);
+        self.time += dt as f64;
+        self.advance_camera(rect.height(), dt);
 
         // Draw every layer and calculate the readout with the same camera.
         self.handle_interaction(ui, &response, canvas_center, rect, selected, cursor_mode);
@@ -53,7 +55,6 @@ impl LevelRenderer {
 
         // Background (sky + ground fill + parallax layers + clouds)
         if self.show_bg {
-            let dt = ui.input(|i| i.stable_dt);
             self.draw_background_all(&painter, canvas_center, rect, dt);
         }
 
@@ -73,7 +74,6 @@ impl LevelRenderer {
         self.draw_pre_terrain_effects(&painter, canvas_center, rect);
 
         // ── Particle simulation (fan, wind, zzz) ──
-        let dt = ui.input(|i| i.stable_dt);
         if self.preview_playback_state == PreviewPlaybackState::Play {
             self.update_particles(dt);
         }
@@ -86,7 +86,9 @@ impl LevelRenderer {
         if self.show_terrain_tris {
             self.draw_terrain_wireframe(&painter, rect);
         }
-        self.draw_terrain_selection(&painter, canvas_center, selected);
+        if !self.playing_camera_tour() {
+            self.draw_terrain_selection(&painter, canvas_center, selected);
+        }
 
         // ── Front-ground + foreground (eff_z < 0), normal queues first ──
         if self.show_bg {
@@ -117,6 +119,11 @@ impl LevelRenderer {
 
         if self.dark_level && self.show_dark_overlay && self.night_vision_enabled() {
             self.draw_night_vision_overlay(&painter, rect);
+        }
+
+        if self.playing_camera_tour() {
+            ui.ctx().request_repaint();
+            return;
         }
 
         // Grid (drawn on top of all scene content)

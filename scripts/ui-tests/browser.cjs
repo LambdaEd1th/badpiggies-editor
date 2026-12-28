@@ -525,6 +525,145 @@ async function openLevelFixture(page) {
   await (await chooser).setFiles(path.resolve(__dirname, "../../crates/core/tests/fixtures/v2.3.6/levels/Level_05_data.bytes"));
 }
 
+async function dragCenter(page, target, dx, dy) {
+  const b = await target.boundingBox();
+  assert.ok(b);
+  const x = b.x + b.width / 2, y = b.y + b.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + dx, y + dy, { steps: 8 });
+  await page.mouse.up();
+}
+
+async function referenceAndTerrain(browser) {
+  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1440, height: 900 } });
+  const id = name => page.getByTestId(name);
+  const click = name => id(name).click();
+  const image = id("reference-image");
+  const expectBounds = (name, expected) => page.waitForFunction(({ name, expected }) => {
+    const box = document.querySelector('[data-testid="' + name + '"]')?.getBoundingClientRect();
+    return box && Object.entries(expected).every(([key, value]) => Math.abs(box[key] - value) < 1.5);
+  }, { name, expected });
+  try {
+    await page.goto(shell);
+    await click("new-level");
+    await click("add-object");
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("combobox", { name: "Data Type:" }).click();
+    await dialog.getByRole("option", { name: "Terrain", exact: true }).click();
+    await dialog.getByRole("button", { name: "Add Terrain" }).click();
+    await page.getByRole("treeitem", { name: "e2dTerrainBase" }).click();
+    await page.locator("#editor-canvas.renderer-ready").waitFor();
+    await click("toggle-references");
+    const picker = page.waitForEvent("filechooser");
+    await click("reference-add");
+    await (await picker).setFiles(path.resolve(__dirname, "../../app/assets/ui/workshop.png"));
+    await image.waitFor();
+    const first = await image.boundingBox();
+    await dragCenter(page, id("reference-move"), 30, -20);
+    await expectBounds("reference-image", { x: first.x + 30, y: first.y - 20 });
+    await page.keyboard.down("Shift");
+    await dragCenter(page, id("reference-handle-se"), -60, -5);
+    await page.keyboard.up("Shift");
+    await page.waitForFunction(w =>
+      document.querySelector('[data-testid="reference-image"]').getBoundingClientRect().width < w - 10,
+    first.width);
+    const resized = await image.boundingBox();
+    assert.ok(Math.abs(resized.width / resized.height - first.width / first.height) < 0.02);
+    await click("reference-lock");
+    await id("reference-move").waitFor({ state: "detached" });
+    assert.equal(await image.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2).id;
+    }), "editor-canvas");
+    await click("reference-visible");
+    await image.waitFor({ state: "detached" });
+    await click("reference-visible");
+    await expectBounds("reference-image", resized);
+    const ne = await id("terrain-handle-ne").boundingBox();
+    const sw = await id("terrain-handle-sw").boundingBox();
+    await dragCenter(page, id("terrain-handle-ne"), 32, -28);
+    await expectBounds("terrain-handle-ne", { x: ne.x + 32, y: ne.y - 28 });
+    await expectBounds("terrain-handle-sw", sw);
+    await page.keyboard.press((process.platform === "darwin" ? "Meta" : "Control") + "+z");
+    await expectBounds("terrain-handle-ne", ne);
+    await expectBounds("reference-image", resized);
+    await page.screenshot({ path: path.join(output, "shell-reference.png") });
+    await page.getByRole("button", { name: "New Level", exact: true }).click();
+    await image.waitFor({ state: "detached" });
+  } finally {
+    await page.close();
+  }
+}
+
+async function cameraKeyframes(browser) {
+  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1440, height: 900 } });
+  const id = name => page.getByTestId(name);
+  const click = name => id(name).click();
+  const bar = id("keyframe-bar");
+  const count = text => bar.getByText(text).waitFor();
+  const field = name => bar.getByRole("textbox", { name, exact: true });
+  const menu = async () => page.getByRole("button", { name: "File", exact: true }).click();
+  try {
+    await openLevelFixture(page);
+    const canvas = page.locator("#editor-canvas.renderer-ready");
+    await canvas.waitFor();
+    await click("toggle-keyframes");
+    await count("1/3");
+    await click("keyframe-next");
+    await count("2/3");
+    await click("guide-properties");
+    const x = Number(await field("X").inputValue());
+    const y = Number(await field("Y").inputValue());
+    const size = Number(await field("Zoom").inputValue());
+    const zoom = (await canvas.boundingBox()).height / (2 * size);
+    await click("keyframe-focus");
+    await page.getByText(new RegExp("^Zoom: " + zoom.toFixed(1) + "x")).waitFor();
+    await dragCenter(page, canvas, 40, -22);
+    await page.waitForFunction(({ x, y, zoom }) => {
+      const value = axis => Number(document.querySelector('[data-testid="keyframe-bar"] input[aria-label="' + axis + '"]')?.value);
+      return Math.abs((value("X") - x) * zoom - 40) < 1 && Math.abs((value("Y") - y) * zoom - 22) < 1;
+    }, { x, y, zoom });
+    await click("keyframe-add");
+    await count("4/4");
+    await click("keyframe-earlier");
+    await count("3/4");
+    await field("Time (s)").fill("7.5");
+    await field("Time (s)").press("Tab");
+    await count("5.0 s");
+    await click("guide-properties");
+    await click("keyframe-play");
+    await id("stage-tools").waitFor({ state: "detached" });
+    await count(/0\.[1-9] \/ 7\.5 s/);
+    await click("keyframe-play");
+    await id("stage-tools").waitFor();
+    await page.getByText(new RegExp("^Zoom: " + zoom.toFixed(1) + "x")).waitFor();
+    await menu();
+    const download = page.waitForEvent("download");
+    await page.getByRole("menuitem", { name: /^Export Level/ }).click();
+    const buffer = await fs.readFile(await (await download).path());
+    assert.match(buffer.toString(), /Array m_controlPoints\s+ArraySize size = 4/);
+    assert.match(buffer.toString(), /Float m_animationTime = 7\.5/);
+    await menu();
+    const picker = page.waitForEvent("filechooser");
+    await page.getByRole("menuitem", { name: /^Open Level File/ }).click();
+    await (await picker).setFiles({ name: "Roundtrip.bytes", mimeType: "application/octet-stream", buffer });
+    await page.getByRole("tab", { name: "Roundtrip.bytes", selected: true }).waitFor();
+    await count("1/4");
+    await click("guide-properties");
+    assert.equal(await field("Time (s)").inputValue(), "7.5");
+    await click("keyframe-delete");
+    await click("keyframe-delete");
+    await count("1/2");
+    assert.ok(await id("keyframe-play").isDisabled());
+    await menu();
+    await page.getByRole("menuitem", { name: /^Export Level/ }).click();
+    await page.getByText(/needs at least 3 keyframes/).waitFor();
+  } finally {
+    await page.close();
+  }
+}
+
 async function dropdownHighlights(browser) {
   const page = await browser.newPage({ locale: "en-US", viewport: { width: 1280, height: 820 }, colorScheme: "dark" });
   const by = (role, name) => page.getByRole(role, { name, exact: true });
@@ -902,7 +1041,7 @@ async function snapshots(browser) {
 (async () => {
   await fs.mkdir(output, { recursive: true });
   const scenarios = { snapshots, smoke, resizeWorkspace, addObjectAndExport, unityBundle, switchLanguage, applicationLogs, saveTable,
-    saveKinds, dropdownHighlights, viewportDrag, overrideHighlighting, largeXmlSearch, mobileControls, themePreference, startupRecovery };
+    saveKinds, dropdownHighlights, viewportDrag, referenceAndTerrain, cameraKeyframes, overrideHighlighting, largeXmlSearch, mobileControls, themePreference, startupRecovery };
   const selected = process.env.UI_CASES?.split(",") || Object.keys(scenarios);
   for (const name of selected) assert.ok(Object.hasOwn(scenarios, name), "Unknown scenario: " + name);
   const browser = await chromium.launch({ channel: "chrome", args: ["--enable-unsafe-webgpu"] });

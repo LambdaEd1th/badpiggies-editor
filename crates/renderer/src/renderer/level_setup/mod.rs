@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::data::assets;
 use crate::domain::types::{LevelData, LevelObject, ObjectIndex, Vec2, Vec3};
 use crate::unity_runtime::components::{
-    Camera as UnityCamera, CameraPreview, LevelManager, Transform as UnityTransform,
+    Camera as UnityCamera, LevelManager, Transform as UnityTransform,
 };
 use crate::unity_runtime::scene::Scene;
 
@@ -124,6 +124,9 @@ impl LevelRenderer {
             construction_view_bounds: None,
             show_preview_route: false,
             custom_preview_route: None,
+            selected_keyframe: None,
+            camera_tour: None,
+            focus_keyframe: None,
             show_terrain_tris: false,
             lit_area_polygons: Vec::new(),
             fan_emitters: Vec::new(),
@@ -250,6 +253,9 @@ impl LevelRenderer {
             construction_view_bounds: None,
             show_preview_route: self.show_preview_route,
             custom_preview_route: None,
+            selected_keyframe: None,
+            camera_tour: None,
+            focus_keyframe: None,
             show_terrain_tris: self.show_terrain_tris,
             lit_area_polygons: Vec::new(),
             fan_emitters: Vec::new(),
@@ -534,35 +540,6 @@ fn goal_area_position(level: &LevelData) -> Option<Vec2> {
         if name.starts_with("GoalArea") || name == "Goal" {
             let pos = obj.position();
             return Some(Vec2 { x: pos.x, y: pos.y });
-        }
-    }
-    None
-}
-
-/// Parse the pre-serialised `CameraPreview.m_controlPoints` from the
-/// `CameraSystem → GameCamera` object hierarchy.  Returns `None` for normal
-/// levels (where the route is built dynamically at runtime by `IngameCamera`).
-pub(super) fn parse_custom_preview_route(level: &LevelData) -> Option<Vec<Vec2>> {
-    for obj in &level.objects {
-        if let LevelObject::Prefab(prefab) = obj
-            && prefab.name == "CameraSystem"
-            && let Some(ref od) = prefab.override_data
-            && let Some((scene, root)) = Scene::from_override_text(&od.raw_text)
-        {
-            let owner = scene.find_child(root, "GameCamera").unwrap_or(root);
-            if let Some((_, cp)) = scene.get_component_of::<CameraPreview>(owner)
-                && !cp.control_points.is_empty()
-            {
-                return Some(
-                    cp.control_points
-                        .iter()
-                        .map(|p| Vec2 {
-                            x: p.position[0],
-                            y: p.position[1],
-                        })
-                        .collect(),
-                );
-            }
         }
     }
     None

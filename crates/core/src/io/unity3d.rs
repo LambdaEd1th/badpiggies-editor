@@ -515,8 +515,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use unity_asset_binary::SerializedFile;
+    use unity_asset_binary::{
+        AssetBundle, BundleEdits, BundleWriter, PackerOptions, SerializedFile, UnityPyPacker,
+    };
 
+    use crate::domain::parser::{parse_level, serialize_level};
+    use crate::domain::types::LevelObject;
     use crate::io::unityfs::UnityFsBundle;
 
     fn sample_bundle_path() -> PathBuf {
@@ -782,6 +786,54 @@ mod tests {
         let actual =
             read_text_asset(&temp_path, &rewritten_entry).expect("read replaced text asset");
         assert_eq!(actual, replacement);
+    }
+
+    #[test]
+    fn replaces_level_1_1_in_padded_unityfs_bundles() {
+        let mut source = AssetBundle::from_bytes(fs::read(sample_bundle_path()).unwrap()).unwrap();
+        // Repack the existing game data with Unity 2021's aligned block layout.
+        source.header.version = 8;
+        source.header.unity_revision = "2021.3.45f2".into();
+        // Raw blocks, LZ4 blocks, a trailing directory, and an unpadded control.
+        for (data_flag, block_info_flag) in [(0x240, 0), (0x243, 3), (0x2c3, 3), (0x40, 0)] {
+            let options = PackerOptions {
+                packer: UnityPyPacker::CustomFlags {
+                    data_flag,
+                    block_info_flag,
+                },
+            };
+            let input = BundleWriter::save(&source, &BundleEdits::new(), options).unwrap();
+            let entries = list_text_assets_from_bytes("episode", input.clone()).unwrap();
+            let entry = entries
+                .iter()
+                .find(|entry| entry.display_name == "level_21_data.bytes")
+                .expect("level 1-1");
+            let original = read_text_asset_from_bytes("episode", &input, entry).unwrap();
+            let mut level = parse_level(original).unwrap();
+            let goal = level.objects.iter_mut().find(|o| o.name() == "GoalArea_01");
+            let Some(LevelObject::Prefab(goal)) = goal else {
+                panic!("missing goal in level 1-1");
+            };
+            goal.position.x += 1.0;
+            let edited = serialize_level(&level);
+            let output = replace_text_asset_in_bundle_bytes(&input, entry, &edited)
+                .unwrap_or_else(|e| panic!("UnityFS flags {data_flag:#x}: {e}"));
+            let saved = read_text_asset_from_bytes("episode", &output, entry).unwrap();
+            assert!(saved == edited, "level changed with flags {data_flag:#x}");
+
+            let reopened = AssetBundle::from_bytes(output).unwrap();
+            assert_eq!(reopened.header.padded(), data_flag & 0x200 != 0);
+            assert_eq!(source.nodes().len(), reopened.nodes().len());
+            for (i, node) in source.nodes().iter().enumerate() {
+                if i != entry.asset_index {
+                    assert!(
+                        source.node_bytes(i).unwrap() == reopened.node_bytes(i).unwrap(),
+                        "unexpected change in {}",
+                        node.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

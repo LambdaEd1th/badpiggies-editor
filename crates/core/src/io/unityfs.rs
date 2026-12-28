@@ -5,12 +5,15 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 
+use unity_asset_binary::{BinaryReader, BundleHeader, Endian};
+
 use crate::diagnostics::error::{AppError, AppResult};
 
 const UNITYFS_SIGNATURE: &str = "UnityFS";
 const COMPRESSION_MASK: u32 = 0x3f;
 const BLOCKS_AND_DIR_COMBINED: u32 = 0x40;
 const BLOCKS_INFO_AT_END: u32 = 0x80;
+const BLOCK_INFO_NEEDS_PADDING_AT_START: u32 = 0x200;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn invalid_data(message: impl Into<String>) -> AppError {
@@ -31,10 +34,7 @@ pub struct UnityFsEntry {
 
 #[derive(Clone, Debug)]
 pub struct UnityFsBundle {
-    signature: String,
-    version: u32,
-    unity_version: String,
-    revision: String,
+    header: BundleHeader,
     entries: Vec<UnityFsEntry>,
 }
 
@@ -63,28 +63,21 @@ impl UnityFsBundle {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> AppResult<Self> {
-        let mut reader = Cursor::new(bytes);
-        let signature = read_cstring(&mut reader)?;
-        if signature != UNITYFS_SIGNATURE {
+        let mut reader = BinaryReader::new(bytes, Endian::Big);
+        let header_error = |e| invalid_data(format!("Invalid UnityFS header: {e}"));
+        let mut header = BundleHeader::parse(&mut reader).map_err(header_error)?;
+        if header.signature != UNITYFS_SIGNATURE {
             return Err(invalid_data(format!(
-                "Unsupported unity bundle signature: {signature}"
+                "Unsupported unity bundle signature: {}",
+                header.signature
             )));
         }
 
-        let version = read_u32_be(&mut reader)?;
-        let unity_version = read_cstring(&mut reader)?;
-        let revision = read_cstring(&mut reader)?;
-
-        if version < 6 {
-            return Err(invalid_data(format!(
-                "Unsupported UnityFS version: {version}"
-            )));
-        }
-
-        let total_file_size = read_u64_be(&mut reader)? as usize;
-        let compressed_blocks_info_size = read_u32_be(&mut reader)? as usize;
-        let uncompressed_blocks_info_size = read_u32_be(&mut reader)? as usize;
-        let header_flags = read_u32_be(&mut reader)?;
+        let total_file_size = usize::try_from(reader.u64().map_err(header_error)?)
+            .map_err(|_| invalid_data("UnityFS file size out of range"))?;
+        let compressed_blocks_info_size = reader.u32().map_err(header_error)? as usize;
+        let uncompressed_blocks_info_size = reader.u32().map_err(header_error)? as usize;
+        header.flags = reader.u32().map_err(header_error)?;
 
         if total_file_size > bytes.len() {
             return Err(invalid_data(format!(
@@ -93,51 +86,40 @@ impl UnityFsBundle {
             )));
         }
 
-        let header_end = reader.position() as usize;
-        let aligned_header_end = if version >= 7 {
-            align_up(header_end, 16)?
-        } else {
-            header_end
-        };
-        let blocks_info_at_end = (header_flags & BLOCKS_INFO_AT_END) != 0;
-        let blocks_info_offset = if blocks_info_at_end {
-            total_file_size
-                .checked_sub(compressed_blocks_info_size)
-                .ok_or_else(|| invalid_data("Invalid UnityFS blocks info size"))?
-        } else {
-            aligned_header_end
-        };
-
-        let blocks_info_end = blocks_info_offset
-            .checked_add(compressed_blocks_info_size)
-            .ok_or_else(|| invalid_data("Invalid UnityFS blocks info range"))?;
-        if blocks_info_end > bytes.len() {
-            return Err(invalid_data("UnityFS blocks info extends beyond file"));
+        if header.aligned_header() {
+            reader.align(16).map_err(header_error)?;
         }
+        let (blocks_info, data_end) = if header.flags & BLOCKS_INFO_AT_END != 0 {
+            let offset = total_file_size
+                .checked_sub(compressed_blocks_info_size)
+                .ok_or_else(|| invalid_data("Invalid UnityFS blocks info size"))?;
+            (&bytes[offset..total_file_size], offset)
+        } else {
+            let info = reader
+                .read_slice(compressed_blocks_info_size)
+                .map_err(header_error)?;
+            (info, total_file_size)
+        };
 
+        // The first data block can be aligned independently of the file header.
+        // Use the same revision-aware layout as the SDK's AssetBundle reader.
+        if header.padded() {
+            reader.align(16).map_err(header_error)?;
+        }
+        let data = bytes
+            .get(reader.position()..data_end)
+            .ok_or_else(|| invalid_data("Invalid UnityFS block data range"))?;
         let blocks_info_bytes = decompress_bytes(
-            header_flags & COMPRESSION_MASK,
-            &bytes[blocks_info_offset..blocks_info_end],
+            header.flags & COMPRESSION_MASK,
+            blocks_info,
             uncompressed_blocks_info_size,
         )?;
 
         let (block_infos, dir_entries) = parse_blocks_info(&blocks_info_bytes)?;
-
-        let data_start = if blocks_info_at_end {
-            aligned_header_end
-        } else {
-            blocks_info_end
-        };
-        let decompressed_data = decompress_data_blocks(bytes, data_start, &block_infos)?;
+        let decompressed_data = decompress_data_blocks(data, &block_infos)?;
         let entries = materialize_entries(&decompressed_data, &dir_entries)?;
 
-        Ok(Self {
-            signature,
-            version,
-            unity_version,
-            revision,
-            entries,
-        })
+        Ok(Self { header, entries })
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -183,34 +165,39 @@ impl UnityFsBundle {
             write_cstring(&mut blocks_info, &entry.name);
         }
 
-        let header_size = cstring_size(&self.signature)
+        let header_size = cstring_size(&self.header.signature)
             + 4
-            + cstring_size(&self.unity_version)
-            + cstring_size(&self.revision)
+            + cstring_size(&self.header.unity_version)
+            + cstring_size(&self.header.unity_revision)
             + 8
             + 4
             + 4
             + 4;
-        let aligned_header_size = if self.version >= 7 {
+        let aligned_header_size = if self.header.aligned_header() {
             align_up(header_size, 16)?
         } else {
             header_size
         };
-        let total_file_size = aligned_header_size + blocks_info.len() + data_region.len();
+        let mut flags = BLOCKS_AND_DIR_COMBINED;
+        let mut data_start = aligned_header_size + blocks_info.len();
+        if self.header.padded() {
+            flags |= BLOCK_INFO_NEEDS_PADDING_AT_START;
+            data_start = align_up(data_start, 16)?;
+        }
+        let total_file_size = data_start + data_region.len();
 
         let mut out = Vec::with_capacity(total_file_size);
-        write_cstring(&mut out, &self.signature);
-        write_u32_be(&mut out, self.version);
-        write_cstring(&mut out, &self.unity_version);
-        write_cstring(&mut out, &self.revision);
+        write_cstring(&mut out, &self.header.signature);
+        write_u32_be(&mut out, self.header.version);
+        write_cstring(&mut out, &self.header.unity_version);
+        write_cstring(&mut out, &self.header.unity_revision);
         write_u64_be(&mut out, total_file_size as u64);
         write_u32_be(&mut out, blocks_info.len() as u32);
         write_u32_be(&mut out, blocks_info.len() as u32);
-        write_u32_be(&mut out, BLOCKS_AND_DIR_COMBINED);
-        if self.version >= 7 {
-            pad_to_alignment(&mut out, 16);
-        }
+        write_u32_be(&mut out, flags);
+        out.resize(aligned_header_size, 0);
         out.extend_from_slice(&blocks_info);
+        out.resize(data_start, 0);
         out.extend_from_slice(&data_region);
 
         Ok(out)
@@ -305,16 +292,12 @@ fn parse_blocks_info(
     Ok((blocks, dirs))
 }
 
-fn decompress_data_blocks(
-    bytes: &[u8],
-    data_start: usize,
-    blocks: &[UnityFsBlockInfo],
-) -> AppResult<Vec<u8>> {
+fn decompress_data_blocks(bytes: &[u8], blocks: &[UnityFsBlockInfo]) -> AppResult<Vec<u8>> {
     let total_size: usize = blocks
         .iter()
         .map(|block| block.uncompressed_size as usize)
         .sum();
-    let mut cursor = data_start;
+    let mut cursor = 0usize;
     let mut jobs = Vec::with_capacity(blocks.len());
     for block in blocks {
         let block_end = cursor
@@ -483,13 +466,6 @@ fn align_up(value: usize, alignment: usize) -> AppResult<usize> {
         .ok_or_else(|| invalid_data("Aligned size overflow"))
 }
 
-fn pad_to_alignment(out: &mut Vec<u8>, alignment: usize) {
-    let remainder = out.len() % alignment;
-    if remainder != 0 {
-        out.resize(out.len() + (alignment - remainder), 0);
-    }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::collections::BTreeSet;
@@ -501,14 +477,11 @@ mod tests {
 
     fn sample_bundle_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Assets/StreamingAssets/AssetBundles/Episode_1_Levels.unity3d")
+            .join("tests/fixtures/v2.3.6/bundles/Episode_1_Levels.unity3d")
     }
 
     #[test]
     fn parses_episode_1_bundle_top_level_entries() {
-        if !sample_bundle_path().is_file() {
-            return;
-        }
         let bundle = UnityFsBundle::from_path(sample_bundle_path()).expect("parse sample bundle");
         let actual: BTreeSet<String> = bundle.entry_names().into_iter().collect();
 
@@ -522,9 +495,6 @@ mod tests {
 
     #[test]
     fn unity_asset_reads_episode_1_container_entries() {
-        if !sample_bundle_path().is_file() {
-            return;
-        }
         let bundle = AssetBundle::from_bytes(std::fs::read(sample_bundle_path()).unwrap())
             .expect("load sample bundle with unity-asset");
         let actual: BTreeSet<String> = (0..bundle.nodes().len())
@@ -546,14 +516,11 @@ mod tests {
         );
         assert!(actual.contains("level_05_data.bytes"));
         assert!(actual.contains("level_49_data.bytes"));
-        assert!(actual.contains("comic_episode_intro_01.png"));
+        assert!(actual.contains("comic_episode_intro_01.tga"));
     }
 
     #[test]
     fn can_replace_entry_and_reparse_written_bundle() {
-        if !sample_bundle_path().is_file() {
-            return;
-        }
         let mut bundle =
             UnityFsBundle::from_path(sample_bundle_path()).expect("parse sample bundle");
         let entry_name = bundle

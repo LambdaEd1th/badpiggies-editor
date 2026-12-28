@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::locale::Language;
 use badpiggies_editor_core::domain::level::refs::{
-    get_prefab_override, level_key_from_filename, prefab_catalog, prefab_index_for_name,
+    get_prefab_override, has_prefab_catalog, is_known_prefab_name, level_key_from_filename,
+    prefab_catalog, prefab_index_for_name,
 };
 use badpiggies_editor_core::domain::level_warning::{LevelWarning, collect_level_warnings};
 use badpiggies_editor_core::domain::prefab_override::{
@@ -280,7 +281,31 @@ pub struct CameraState {
 
 #[derive(Clone)]
 pub struct Clipboard {
+    level_key: String,
     subtrees: Vec<Vec<LevelObject>>,
+}
+
+impl Clipboard {
+    fn remap_prefabs(&mut self, target: &str) -> Result<(), &str> {
+        if self.level_key == target
+            || !has_prefab_catalog(&self.level_key)
+            || !has_prefab_catalog(target)
+        {
+            return Ok(());
+        }
+        // The game instantiates the loader entry, not the user-editable instance name.
+        for object in self.subtrees.iter_mut().flatten() {
+            let LevelObject::Prefab(prefab) = object else {
+                continue;
+            };
+            let name = get_prefab_override(&self.level_key, prefab.prefab_index)
+                .ok_or(prefab.name.as_str())?;
+            if get_prefab_override(target, prefab.prefab_index) != Some(name) {
+                prefab.prefab_index = prefab_index_for_name(target, name).ok_or(name)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1174,7 +1199,10 @@ impl EditorState {
             .map(|&index| level.clone_subtree(index))
             .collect::<Vec<_>>();
         if !subtrees.is_empty() {
-            self.clipboard = Some(Clipboard { subtrees });
+            self.clipboard = Some(Clipboard {
+                level_key: level_key_from_filename(&self.active().file_name),
+                subtrees,
+            });
         }
     }
 
@@ -1184,9 +1212,17 @@ impl EditorState {
     }
 
     pub fn paste(&mut self) {
-        let Some(clipboard) = self.clipboard.clone() else {
+        let Some(mut clipboard) = self.clipboard.clone() else {
             return;
         };
+        if let Err(name) =
+            clipboard.remap_prefabs(&level_key_from_filename(&self.active().file_name))
+        {
+            self.active_mut().status = self
+                .t()
+                .format("status_paste_prefab_unavailable", &[("name", name.into())]);
+            return;
+        }
         let parent = self
             .active()
             .selected
@@ -1209,6 +1245,7 @@ impl EditorState {
             }
         });
         self.active_mut().selected = pasted.into_iter().collect();
+        self.active_mut().status.clear();
     }
 
     pub fn duplicate_selected(&mut self) {
@@ -1355,9 +1392,16 @@ impl EditorState {
     }
 
     pub fn set_add_object_name(&mut self, name: String) {
-        let level_key = level_key_from_filename(&self.active().file_name);
-        if let Some(prefab_index) = prefab_index_for_name(&level_key, name.trim()) {
-            self.add_object.prefab_index = Some(prefab_index);
+        let trimmed = name.trim();
+        if is_known_prefab_name(trimmed) {
+            let level_key = level_key_from_filename(&self.active().file_name);
+            let selected = self
+                .add_object
+                .prefab_index
+                .and_then(|i| get_prefab_override(&level_key, i));
+            if selected != Some(trimmed) {
+                self.add_object.prefab_index = prefab_index_for_name(&level_key, trimmed);
+            }
         }
         self.add_object.name = name;
     }
@@ -2262,6 +2306,83 @@ mod tests {
         };
         assert_eq!(prefab.name, "Bird_Red");
         assert_eq!(prefab.prefab_index, bird_index);
+    }
+
+    #[test]
+    fn unavailable_prefab_names_do_not_reuse_a_previous_selection() {
+        let mut editor = editor();
+        editor.load_level("level_sandbox_06_data.bytes".into(), LevelData::default());
+        let revision = editor.active().revision;
+        for name in ["Bird_Red", "Slingshot"] {
+            editor.open_add_object(None);
+            editor.select_add_object_prefab(15);
+            assert_eq!(editor.add_object.name, "Bush_03_0");
+            editor.set_add_object_name(format!(" {name} "));
+            assert!(!editor.can_add_prefab());
+            editor.add_prefab();
+            assert_eq!(editor.active().revision, revision);
+            assert!(matches!(editor.modal, Some(Modal::AddObject)));
+        }
+    }
+
+    #[test]
+    fn pasting_prefabs_uses_the_target_loader_or_rejects_the_whole_selection() {
+        let mut editor = editor();
+        editor.load_level("scenario_55_data.bytes".into(), LevelData::default());
+        editor.add_parent();
+        for (index, name) in [(131, "Scout"), (151, "Slingshot")] {
+            editor.open_add_object(None);
+            editor.select_add_object_prefab(index);
+            editor.set_add_object_name(name.into());
+            editor.add_prefab();
+        }
+        editor.move_tree_object(1, 0);
+        editor.set_selection([0, 2]);
+        editor.copy_selected();
+
+        editor.load_level("level_sandbox_06_data.bytes".into(), LevelData::default());
+        let revision = editor.active().revision;
+        editor.paste();
+        assert!(editor.status_text().contains("Bird_Red"));
+        assert_eq!(editor.active().revision, revision);
+        assert!(!editor.can_undo());
+        assert!(editor.active().selected.is_empty());
+        assert!(editor.active().level.as_ref().unwrap().objects.is_empty());
+
+        editor.load_level("scenario_32_data.bytes".into(), LevelData::default());
+        editor.paste();
+        let level = editor.active().level.as_ref().unwrap();
+        let saved = parse_level(serialize_level(level)).unwrap();
+        let prefabs: Vec<_> = saved
+            .objects
+            .iter()
+            .filter_map(LevelObject::as_prefab)
+            .map(|o| (o.name.as_str(), o.prefab_index))
+            .collect();
+        assert_eq!(prefabs, [("Scout", 50), ("Slingshot", 45)]);
+        editor.undo();
+        assert!(editor.active().level.as_ref().unwrap().objects.is_empty());
+    }
+
+    #[test]
+    fn copying_preserves_explicit_duplicate_indices_without_a_different_loader() {
+        let mut editor = editor();
+        editor.load_level("scenario_41_data.bytes".into(), LevelData::default());
+        assert_eq!(
+            prefab_index_for_name("scenario_41_data", "Bird_Red"),
+            Some(87)
+        );
+        editor.open_add_object(None);
+        editor.select_add_object_prefab(91);
+        editor.set_add_object_name(" Bird_Red ".into());
+        editor.add_prefab();
+        editor.copy_selected();
+        for target in ["SCENARIO_41_DATA.yaml", "custom.bytes"] {
+            editor.load_level(target.into(), LevelData::default());
+            editor.paste();
+            let level = editor.active().level.as_ref().unwrap();
+            assert_eq!(level.objects[0].as_prefab().unwrap().prefab_index, 91);
+        }
     }
 
     #[test]

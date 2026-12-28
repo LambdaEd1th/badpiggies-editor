@@ -813,6 +813,28 @@ mod tests {
         assert!((renderer.camera.zoom - (600.0 / 90.0)).abs() < 0.001);
     }
 
+    #[test]
+    fn preview_does_not_invent_a_sprite_for_an_invalid_loader_index() {
+        let mut renderer = LevelRenderer::new_for_test();
+        let mut bird = prefab("Bird_Red", "");
+        bird.prefab_index = 800;
+        let level = LevelData {
+            objects: vec![LevelObject::Prefab(bird)],
+            roots: vec![0],
+        };
+        renderer.set_level_key("level_sandbox_06_data.bytes");
+        renderer.set_level(&level);
+        let marker = &renderer.sprite_data[0];
+        assert_eq!(marker.name, "?#800");
+        assert!(marker.atlas.is_none() && !marker.is_hidden);
+        assert!(renderer.bird_positions.is_empty());
+
+        renderer.set_level_key("custom.bytes");
+        renderer.set_level(&level);
+        assert_eq!(renderer.sprite_data[0].name, "Bird_Red");
+        assert_eq!(renderer.bird_positions.len(), 1);
+    }
+
     fn prefab(name: &str, raw_text: &str) -> PrefabInstance {
         PrefabInstance {
             name: name.to_string(),

@@ -1,4 +1,5 @@
 use super::*;
+use badpiggies_editor_core::domain::level::refs::is_known_prefab_name;
 use badpiggies_editor_core::domain::types::DataType;
 
 pub(super) fn form(state: Model, p: Palette, t: &'static I18n) -> View {
@@ -84,16 +85,19 @@ pub(super) fn form(state: Model, p: Palette, t: &'static I18n) -> View {
         )
         .child(dynamic(move || {
             state.with(|s| {
-                let key = if empty {
-                    Some("add_prefab_catalog_missing")
+                if empty {
+                    Some(label(t.get("add_prefab_catalog_missing"), p.muted, 13.))
                 } else if s.add_object.data_type != DataType::Terrain
                     && s.add_object.prefab_index.is_none()
                 {
-                    Some("add_prefab_required")
+                    if is_known_prefab_name(s.add_object.name.trim()) {
+                        Some(label(t.get("status_add_prefab_invalid"), p.error, 13.))
+                    } else {
+                        Some(label(t.get("add_prefab_required"), p.muted, 13.))
+                    }
                 } else {
                     None
-                };
-                key.map(|k| label(t.get(k), p.muted, 13.))
+                }
             })
         }))
         .child(fields::select(

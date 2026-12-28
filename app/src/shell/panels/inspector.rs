@@ -4,6 +4,7 @@ use crate::editor_state::properties::*;
 use badpiggies_editor_core::{
     data::goal_animation::{GoalAnimationState, parse_goal_animation_state},
     domain::{
+        level::refs::{get_prefab_override, has_prefab_catalog, level_key_from_filename},
         prefab_override::{OverrideNode, parse_override_text},
         terrain_gen::{extract_curve_nodes, is_closed_loop},
         types::{DataType, PrefabInstance, TerrainData, Vec3},
@@ -71,6 +72,23 @@ pub(super) fn form(state: Model, i: usize, is_prefab: bool, p: Palette, t: &'sta
                 },
             ),
         ));
+        content = content.child(dynamic(move || {
+            state.with(|s| {
+                let instance = prefab(s, i)?;
+                let key = level_key_from_filename(&s.active().file_name);
+                match get_prefab_override(&key, instance.prefab_index) {
+                    Some(name) if name != instance.name => Some(label(
+                        t.format("prop_resolved_prefab", &[("name", name.into())]),
+                        p.muted,
+                        13.,
+                    )),
+                    None if has_prefab_catalog(&key) => {
+                        Some(label(t.get("prop_invalid_prefab_index"), p.error, 13.))
+                    }
+                    _ => None,
+                }
+            })
+        }));
     }
     for key in ["prop_position", "prop_rotation", "prop_scale"] {
         if !is_prefab && key != "prop_position" {

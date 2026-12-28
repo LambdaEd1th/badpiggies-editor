@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::data::assets;
 use crate::domain::types::{ObjectIndex, Vec2};
+use crate::unity_runtime::components::camera_preview::{CameraControlPoint, CameraPreview};
 
 use super::{ATLAS_FILES, CursorMode, GLOW_ATLAS, GOAL_FLAG_TEXTURE, LevelRenderer, particles};
 
@@ -88,118 +89,59 @@ fn bounds_center(bounds: [f32; 4]) -> Vec2 {
     }
 }
 
-fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * t
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
-}
-
-fn sample_bple_preview_route(points: &[Vec2]) -> Vec<Vec2> {
-    if points.len() < 2 {
-        return points.to_vec();
-    }
-    if points.len() == 2 {
-        return points.to_vec();
-    }
-
-    let mut cp = Vec::with_capacity(points.len() + 2);
-    cp.push(points[0]);
-    cp.extend_from_slice(points);
-    cp.push(*points.last().unwrap_or(&points[0]));
-
-    let mut out = Vec::new();
-    for i in 1..(cp.len() - 2) {
-        let p0 = cp[i - 1];
-        let p1 = cp[i];
-        let p2 = cp[i + 1];
-        let p3 = cp[i + 2];
-        let samples = 20;
-        for s in 0..samples {
-            let t = s as f32 / samples as f32;
-            out.push(Vec2 {
-                x: catmull_rom(p0.x, p1.x, p2.x, p3.x, t),
-                y: catmull_rom(p0.y, p1.y, p2.y, p3.y, t),
-            });
-        }
-    }
-    if let Some(last) = points.last().copied() {
-        out.push(last);
-    }
-    out
-}
-
-/// Catmull-Rom closed loop: the path wraps back to the first point.
-/// The serialised control points in sandbox levels already start and end near
-/// the same position, but we still close the wrap in the ghost padded array so
-/// the interpolation is smooth through the seam.
-fn sample_bple_sandbox_route(points: &[Vec2]) -> Vec<Vec2> {
-    let n = points.len();
-    if n < 2 {
-        return points.to_vec();
-    }
-    // Pad with wrap-around neighbours so tangents at the endpoints are smooth.
-    // cp[0] = points[n-1], cp[1..=n] = original, cp[n+1] = points[0]
-    let mut cp = Vec::with_capacity(n + 2);
-    cp.push(points[n - 1]);
-    cp.extend_from_slice(points);
-    cp.push(points[0]);
-
-    let mut out = Vec::new();
-    // Only iterate up to n-1 so the last point does NOT connect back to the first.
-    for i in 1..n {
-        let p0 = cp[i - 1];
-        let p1 = cp[i];
-        let p2 = cp[(i + 1) % cp.len()];
-        let p3 = cp[(i + 2) % cp.len()];
-        let samples = 20;
-        for s in 0..samples {
-            let t = s as f32 / samples as f32;
-            out.push(Vec2 {
-                x: catmull_rom(p0.x, p1.x, p2.x, p3.x, t),
-                y: catmull_rom(p0.y, p1.y, p2.y, p3.y, t),
-            });
-        }
-    }
-    // Append the final control point exactly so the line ends there.
-    if let Some(&last) = points.last() {
-        out.push(last);
-    }
-    out
-}
-
-fn draw_dashed_polyline(
+fn draw_camera_path(
     painter: &crate::gpu2d::Painter,
-    pts: &[crate::gpu2d::Pos2],
-    stroke: crate::gpu2d::Stroke,
-    dash_len: f32,
-    gap_len: f32,
+    viewport: crate::gpu2d::Rect,
+    camera: &super::Camera,
+    route: &CameraPreview,
+    arrow_at_end: bool,
 ) {
-    if pts.len() < 2 {
+    use crate::gpu2d::{Color32, Stroke, pos2};
+    let samples = route.control_points.len().saturating_sub(1) * 20;
+    if samples == 0 {
         return;
     }
-    for pair in pts.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len <= 1e-3 {
+    let center = viewport.center();
+    let radius = viewport.width().hypot(viewport.height()) * 0.5 + 2.;
+    let stroke = Stroke::new(2., Color32::from_rgba_unmultiplied(140, 230, 255, 210));
+    let arrow = if arrow_at_end { samples } else { samples / 2 };
+    let mut previous = camera.world_to_screen(route.control_points[0].center(), center.to_vec2());
+    let mut phase = 0.;
+    const DASH: f32 = 8.;
+    const PERIOD: f32 = DASH + 6.;
+    for i in 1..=samples {
+        let time = route.duration() * (i as f32 / samples as f32);
+        let Some(frame) = route.sample(time) else {
+            continue;
+        };
+        let b = camera.world_to_screen(frame.center(), center.to_vec2());
+        let a = std::mem::replace(&mut previous, b);
+        let delta = b - a;
+        let len = delta.x.hypot(delta.y);
+        if !len.is_finite() || len < 1e-3 {
             continue;
         }
-        let ux = dx / len;
-        let uy = dy / len;
-        let mut dist = 0.0;
-        while dist < len {
-            let d0 = dist;
-            let d1 = (dist + dash_len).min(len);
-            let p0 = crate::gpu2d::pos2(a.x + ux * d0, a.y + uy * d0);
-            let p1 = crate::gpu2d::pos2(a.x + ux * d1, a.y + uy * d1);
-            painter.line_segment([p0, p1], stroke);
-            dist += dash_len + gap_len;
+        if i == arrow && viewport.expand(14.).contains(b) {
+            draw_arrow_head(painter, b, a, stroke);
         }
+        // Work in a viewport-sized interval even if a keyframe is far off screen.
+        // Carry dash phase between samples to keep short segments from looking solid.
+        let ux = delta.x / len;
+        let uy = delta.y / len;
+        let mid = (center.x - a.x) * ux + (center.y - a.y) * uy;
+        let start = (mid - radius).max(0.);
+        let visible = (mid + radius).min(len) - start;
+        if visible > 0. && crate::gpu2d::Rect::from_two_pos(a, b).intersects(viewport.expand(2.)) {
+            let at = |d: f32| pos2(a.x + ux * (start + d), a.y + uy * (start + d));
+            let mut d = -(phase + start) % PERIOD;
+            while d < visible {
+                if d + DASH > 0. {
+                    painter.line_segment([at(d.max(0.)), at((d + DASH).min(visible))], stroke);
+                }
+                d += PERIOD;
+            }
+        }
+        phase = (phase + len) % PERIOD;
     }
 }
 
@@ -593,7 +535,7 @@ impl LevelRenderer {
         };
 
         if self.show_preview_route {
-            if let Some(ref route_points) = self.custom_preview_route {
+            if let Some(route) = &self.custom_preview_route {
                 if let Some(vals) = self.camera_limits {
                     draw_bounds(
                         crate::renderer::BoundsEditTarget::CameraLimits,
@@ -611,52 +553,51 @@ impl LevelRenderer {
                     );
                 }
 
-                if self.show_preview_route && route_points.len() >= 2 {
-                    let sampled = sample_bple_sandbox_route(route_points);
-                    let mut screen_pts = Vec::with_capacity(sampled.len());
-                    for p in sampled {
-                        screen_pts.push(self.camera.world_to_screen(p, canvas_center));
-                    }
-                    draw_dashed_polyline(
-                        painter,
-                        &screen_pts,
-                        crate::gpu2d::Stroke::new(
-                            2.0,
-                            crate::gpu2d::Color32::from_rgba_unmultiplied(140, 230, 255, 210),
-                        ),
-                        8.0,
-                        6.0,
-                    );
-                    if screen_pts.len() >= 2 {
-                        draw_arrow_head(
-                            painter,
-                            screen_pts[1],
-                            screen_pts[0],
-                            crate::gpu2d::Stroke::new(
-                                2.0,
-                                crate::gpu2d::Color32::from_rgba_unmultiplied(140, 230, 255, 220),
-                            ),
-                        );
-                    }
-                }
+                draw_camera_path(painter, rect, &self.camera, route, false);
 
-                for (i, &world_pt) in route_points.iter().enumerate() {
-                    let screen = self.camera.world_to_screen(world_pt, canvas_center);
+                for i in self.keyframe_order(route.control_points.len()) {
+                    use crate::gpu2d::{Align2, Color32, FontId, Stroke, vec2};
+                    let point = route.control_points[i];
+                    let screen = self.camera.world_to_screen(point.center(), canvas_center);
+                    if !rect.expand(36.).contains(screen) {
+                        continue;
+                    }
                     let target = crate::renderer::RouteNodeTarget::CustomPreview(i);
-                    draw_route_node(
-                        painter,
+                    let radius = route_node_radius(target, 11.);
+                    let fill = if self.selected_keyframe == Some(i) {
+                        Color32::from_rgb(255, 198, 65)
+                    } else {
+                        Color32::from_rgb(91, 222, 242)
+                    };
+                    let ink = Color32::from_rgb(9, 45, 53);
+                    painter.circle_filled(
                         screen,
-                        route_node_radius(target, 5.0),
-                        route_node_fill(
-                            target,
-                            crate::gpu2d::Color32::from_rgba_unmultiplied(140, 230, 255, 230),
-                            crate::gpu2d::Color32::from_rgba_unmultiplied(200, 245, 255, 240),
+                        radius,
+                        route_node_fill(target, fill, Color32::WHITE),
+                    );
+                    painter.circle_stroke(screen, radius, Stroke::new(1.5, ink));
+                    painter.text(
+                        screen - vec2(0., 7.),
+                        Align2::CENTER_TOP,
+                        (i + 1).to_string(),
+                        FontId::proportional(12.),
+                        ink,
+                    );
+                    let caption = screen + vec2(0., radius + 2.);
+                    painter.rect_filled(
+                        crate::gpu2d::Rect::from_center_size(
+                            caption + vec2(0., 8.),
+                            vec2(44., 16.),
                         ),
-                        crate::gpu2d::Stroke::new(
-                            1.5,
-                            crate::gpu2d::Color32::from_rgba_unmultiplied(20, 70, 90, 220),
-                        ),
-                        &(i + 1).to_string(),
+                        6.,
+                        ink,
+                    );
+                    painter.text(
+                        caption,
+                        Align2::CENTER_TOP,
+                        format!("{:.1}s", route.time_at(i)),
+                        FontId::proportional(11.),
+                        Color32::WHITE,
                     );
                 }
             } else {
@@ -696,40 +637,17 @@ impl LevelRenderer {
                         bounds_center(build_bounds),
                     ];
 
-                    if self.show_preview_route {
-                        let sampled = sample_bple_preview_route(&logical_route);
-                        let mut screen_pts = Vec::with_capacity(sampled.len());
-                        for p in sampled {
-                            screen_pts.push(self.camera.world_to_screen(p, canvas_center));
-                        }
-                        draw_dashed_polyline(
-                            painter,
-                            &screen_pts,
-                            crate::gpu2d::Stroke::new(
-                                2.0,
-                                crate::gpu2d::Color32::from_rgba_unmultiplied(140, 230, 255, 210),
-                            ),
-                            8.0,
-                            6.0,
-                        );
-
-                        if let Some(tip) = screen_pts.last().copied()
-                            && screen_pts.len() >= 2
-                        {
-                            let from = screen_pts[screen_pts.len() - 2];
-                            draw_arrow_head(
-                                painter,
-                                tip,
-                                from,
-                                crate::gpu2d::Stroke::new(
-                                    2.0,
-                                    crate::gpu2d::Color32::from_rgba_unmultiplied(
-                                        140, 230, 255, 220,
-                                    ),
-                                ),
-                            );
-                        }
-                    }
+                    let route = CameraPreview {
+                        control_points: logical_route
+                            .iter()
+                            .map(|p| CameraControlPoint {
+                                position: [p.x, p.y],
+                                zoom: 1.,
+                            })
+                            .collect(),
+                        ..CameraPreview::default()
+                    };
+                    draw_camera_path(painter, rect, &self.camera, &route, true);
 
                     let initial_screen =
                         self.camera.world_to_screen(logical_route[0], canvas_center);

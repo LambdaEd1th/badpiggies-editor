@@ -42,15 +42,49 @@ const canvas = "id:level-canvas-host";
 const x = "id:properties-pane >> label:/ X$/ >> nth=0";
 const y = "id:properties-pane >> label:/ Y$/ >> nth=0";
 
-async function openLevel() {
+async function openLevelFixture() {
   const app = await openWorkspace();
   await app.dropFiles(workspace, [fixture("crates/core/tests/fixtures/v2.3.6/levels/Level_05_data.bytes")]);
   await app.waitFor("CameraSystem", { timeout: 30000 });
+  return app;
+}
+
+async function openLevel() {
+  const app = await openLevelFixture();
   await app.press("CameraSystem");
   await app.waitFor(x);
   await app.waitFor(y);
   return { app, startX: Number(app.value(x)), startY: Number(app.value(y)) };
 }
+
+test("AppKit imports, resizes and locks a reference", async () => {
+  const app = await openWorkspace();
+  await app.press("id:new-level");
+  await app.waitFor(canvas);
+  await app.dropFiles(workspace, [fixture("app/assets/ui/workshop.png")]);
+  const handle = "id:reference-handle-se";
+  await app.waitFor(handle);
+  const width = app.layout("id:reference-image").width;
+  await app.drag(handle, { x: -44, y: -12 });
+  await app.waitUntil(() => Math.abs(app.layout("id:reference-image").width - width + 44) < 2);
+  await app.press("id:reference-lock");
+  expect(app.shows(handle)).toBe(false);
+  await app.press("id:reference-visible");
+  expect(app.shows("id:reference-image")).toBe(false);
+});
+
+test("AppKit records and previews camera keyframes", async () => {
+  const app = await openLevelFixture();
+  await app.press("id:toggle-keyframes");
+  await app.waitFor("id:keyframe-bar >> text:/1\\/3/");
+  await app.press("id:keyframe-add");
+  await app.waitFor("id:keyframe-bar >> text:/4\\/4/");
+  await app.screenshot(output + "/macos-keyframes.png");
+  await app.press("id:keyframe-play");
+  await app.waitUntil(() => !app.shows("id:stage-tools"));
+  await app.press("id:keyframe-play");
+  await app.waitFor("id:stage-tools");
+});
 
 test("AppKit drags an object past the press threshold", async () => {
   const { app, startX, startY } = await openLevel();

@@ -16,6 +16,9 @@ Edit Bad Piggies levels and saves in your browser or on Windows, macOS and Linux
 2. Scroll to zoom, hold `Space` and drag to pan, or press `F` to fit the level.
 3. Press `V` to move objects or `P` to draw terrain. Use **File > Export Level** to save a copy.
 
+- **Tracing:** Drop a PNG, JPEG or WebP onto the level. Lock it to edit the terrain underneath. Drag the corners of an image or selected terrain to resize it; hold `Shift` to keep proportions. Reference images stay in the tab and are never exported.
+- **Camera:** Open **View > Preview Route** to record the current view, drag numbered keyframes or preview the path. Custom paths need at least three keyframes for playback and game export. Shorter drafts can be saved as YAML or TOML.
+
 ## Run from source
 
 Both apps use Rust, Native Shell and wgpu. Follow the [setup instructions](DEVELOPMENT.md#setup),

@@ -28,11 +28,14 @@ use super::super::terrain;
 use super::{
     compute_world_position, find_bg_override_text, find_bg_root_position, load_raw_rgba,
     parse_authored_camera, parse_camera_limits, parse_construction_view_bounds,
-    parse_custom_preview_route, parse_initial_view_bounds,
+    parse_initial_view_bounds,
 };
 
 impl LevelRenderer {
     pub fn set_level(&mut self, level: &LevelData) {
+        self.stop_camera_tour();
+        self.bounds_dragging = None;
+        self.route_node_dragging = None;
         // Drop old GPU resources (wgpu resources are reference-counted)
         self.edge_gpu_meshes = Rc::new(Vec::new());
         self.opaque_batch = None;
@@ -545,7 +548,9 @@ impl LevelRenderer {
         self.camera_limits = parse_camera_limits(level);
         self.initial_view_bounds = parse_initial_view_bounds(level);
         self.construction_view_bounds = parse_construction_view_bounds(level);
-        self.custom_preview_route = parse_custom_preview_route(level);
+        self.custom_preview_route =
+            crate::unity_runtime::components::CameraPreview::from_level(level)
+                .filter(|route| !route.control_points.is_empty());
 
         if let Some((center, zoom)) = parse_authored_camera(level) {
             self.camera.center = center;

@@ -22,7 +22,7 @@ fn apply_touch_transform(
 }
 
 impl LevelRenderer {
-    pub(super) fn cancel_bounds_interactions(&mut self) {
+    pub(in crate::renderer) fn cancel_bounds_interactions(&mut self) {
         if let Some(drag) = self.bounds_dragging.take() {
             self.set_bounds_for_target(drag.target, drag.original_limits);
         }
@@ -103,6 +103,7 @@ impl LevelRenderer {
         canvas_center: crate::gpu2d::Vec2,
     ) -> bool {
         if !self.show_preview_route {
+            self.cancel_bounds_interactions();
             self.bounds_hovered_handle = None;
             self.route_node_hovered = None;
             return false;
@@ -114,7 +115,7 @@ impl LevelRenderer {
             let press = response.drag_start_pos(primary);
             let pointer = press.or_else(|| response.hover_pos());
             self.route_node_hovered =
-                pointer.and_then(|pos| self.detect_route_node(pos, canvas_center, 9.0));
+                pointer.and_then(|pos| self.detect_route_node(pos, canvas_center, 12.0));
             self.bounds_hovered_handle = if self.route_node_hovered.is_none() {
                 pointer.and_then(|pos| self.detect_visible_bounds_handle(pos, canvas_center, 8.0))
             } else {
@@ -270,15 +271,15 @@ impl LevelRenderer {
             RouteNodeTarget::CustomPreview(index) => self
                 .custom_preview_route
                 .as_ref()
-                .and_then(|points| points.get(index).copied()),
+                .and_then(|route| route.control_points.get(index).map(|point| point.center())),
         }
     }
 
     fn set_custom_route_point(&mut self, index: usize, point: Vec2) {
-        if let Some(points) = self.custom_preview_route.as_mut()
-            && let Some(slot) = points.get_mut(index)
+        if let Some(route) = self.custom_preview_route.as_mut()
+            && let Some(slot) = route.control_points.get_mut(index)
         {
-            *slot = point;
+            slot.position = [point.x, point.y];
         }
     }
 
@@ -287,6 +288,20 @@ impl LevelRenderer {
             x: bounds[0] + (bounds[2] * 0.5),
             y: bounds[1] - (bounds[3] * 0.5),
         }
+    }
+
+    // Coincident frames (e.g. zooming in place) must paint and hit-test in
+    // the same order. Keep the dragged or selected keyframe on top.
+    pub(in crate::renderer) fn keyframe_order(
+        &self,
+        count: usize,
+    ) -> impl DoubleEndedIterator<Item = usize> {
+        let active = match self.route_node_dragging.map(|d| d.target) {
+            Some(RouteNodeTarget::CustomPreview(i)) => Some(i),
+            _ => self.selected_keyframe,
+        }
+        .filter(|&i| i < count);
+        (0..count).filter(move |&i| Some(i) != active).chain(active)
     }
 
     fn detect_route_node(
@@ -299,9 +314,10 @@ impl LevelRenderer {
         let mut best = None;
         let mut best_dist_sq = f32::INFINITY;
 
-        if let Some(points) = self.custom_preview_route.as_ref() {
-            for (index, &point) in points.iter().enumerate() {
-                let screen = self.camera.world_to_screen(point, canvas_center);
+        if let Some(route) = self.custom_preview_route.as_ref() {
+            for index in self.keyframe_order(route.control_points.len()).rev() {
+                let point = route.control_points[index];
+                let screen = self.camera.world_to_screen(point.center(), canvas_center);
                 let dx = pointer.x - screen.x;
                 let dy = pointer.y - screen.y;
                 let dist_sq = dx * dx + dy * dy;
@@ -497,6 +513,32 @@ mod tests {
     }
 
     #[test]
+    fn coincident_keyframes_drag_the_visible_selection() {
+        let mut renderer = LevelRenderer::new_for_test();
+        renderer.show_preview_route = true;
+        renderer.selected_keyframe = Some(1);
+        renderer.custom_preview_route = Some(crate::unity_runtime::components::CameraPreview {
+            control_points: vec![Default::default(); 3],
+            ..Default::default()
+        });
+        let mut input = RawInput::default();
+        input.pointer_event(
+            "down", 160., 120., 0, 1, false, false, false, false, "mouse",
+        );
+        input.pointer_event("up", 180., 120., 0, 0, false, false, false, false, "mouse");
+        assert!(renderer.handle_bounds_drag(&input.frame(320, 240, 0.016).1, vec2(160., 120.)));
+        assert_eq!(renderer.route_node_drag_result.take().unwrap().index, 1);
+        let points = &renderer
+            .custom_preview_route
+            .as_ref()
+            .unwrap()
+            .control_points;
+        assert_eq!(points[0].position, [0., 0.]);
+        assert_eq!(points[1].position, [0.5, 0.]);
+        assert_eq!(points[2].position, [0., 0.]);
+    }
+
+    #[test]
     fn bounds_and_route_use_press_target_and_final_release_in_one_frame() {
         let mut renderer = LevelRenderer::new_for_test();
         renderer.show_preview_route = true;
@@ -514,7 +556,10 @@ mod tests {
         );
         assert!(renderer.bounds_dragging.is_none());
 
-        renderer.custom_preview_route = Some(vec![Vec2::default()]);
+        renderer.custom_preview_route = Some(crate::unity_runtime::components::CameraPreview {
+            control_points: vec![Default::default()],
+            ..Default::default()
+        });
         input.pointer_event(
             "down", 160., 120., 0, 1, false, false, false, false, "mouse",
         );

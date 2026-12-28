@@ -74,33 +74,12 @@ fn fill_controls(state: Model, i: usize, p: Palette, t: &'static I18n) -> View {
                 .bg(rgb(p.control))
                 .text_color(rgb(p.ink)),
         );
-    let opacity = nsh_base::slider()
-        .min(0.)
-        .max(1.)
-        .step(0.01)
-        .accessibility_label(t.get("prop_fill_opacity"))
-        .value(move || {
-            nsh_base::SliderValue::Single(terrain_value(state, i, |d| d.fill_color.a as f64))
-        })
-        .h(px(h))
-        .flex_1()
-        .min_w(px(0.))
-        .justify_center()
-        .px(px(9.))
-        .track_style(|s| s.h(px(32.)).justify_center())
-        .indicator_style(move |s| s.h(px(12.)).rounded(px(6.)).bg(rgb(p.control)))
-        .range_style(move |s| s.bg(rgb(p.accent)).rounded(px(6.)))
-        .thumb_style(move |s| {
-            s.w(px(8.))
-                .h(px(32.))
-                .rounded(px(4.))
-                .border_2()
-                .border_color(rgb(p.surface))
-                .bg(rgb(p.accent))
-        })
-        .on_change(move |v: &nsh_base::SliderValue| {
-            state.update(|s| update_terrain_alpha(s, i, v.start() as f32))
-        });
+    let opacity = fields::opacity(
+        p,
+        t.get("prop_fill_opacity"),
+        move || terrain_value(state, i, |d| d.fill_color.a),
+        move |v| state.update(|s| update_terrain_alpha(s, i, v)),
+    );
     fields::row(
         p,
         title,
@@ -162,6 +141,38 @@ pub(super) fn section(state: Model, i: usize, curves: usize, p: Palette, t: &'st
             move |v| state.update(|s| update_terrain_closed(s, i, v)),
         ))
         .child(fill_controls(state, i, p, t));
+    let revision = computed(move || state.with(|s| s.active().revision));
+    let bounds = computed(move || {
+        revision.get();
+        state.with_untracked(|s| s.terrain_box(i))
+    });
+    for (key, horizontal) in [("guide_width", true), ("guide_height", false)] {
+        let name = t.get(key);
+        panel = panel.child(fields::row(
+            p,
+            name.clone(),
+            fields::number(
+                p,
+                name,
+                0.5,
+                move || {
+                    bounds
+                        .get()
+                        .map_or(0., |r| if horizontal { r.width } else { r.height })
+                },
+                move |value| {
+                    if let Some(mut r) = bounds.get_untracked() {
+                        if horizontal {
+                            r.width = value;
+                        } else {
+                            r.height = value;
+                        }
+                        state.update(|s| s.resize_terrain(i, r));
+                    }
+                },
+            ),
+        ));
+    }
     for (key, id) in [
         ("prop_fill_tex_index", "texture"),
         ("prop_fill_offset_x", "offset_x"),

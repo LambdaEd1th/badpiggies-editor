@@ -70,7 +70,21 @@ fn change(state: Model, event: CanvasMessage) {
         } => s.draw_terrain(points, closed, texture_index, has_collider),
         BoundsChanged { target, bounds } => s.update_bounds(&target, bounds),
         RouteNodeChanged { index, x, y } => s.update_route_node(index, Vec2 { x, y }),
-        Camera { x, y, zoom, theme } => s.camera = CameraState { x, y, zoom, theme },
+        Camera {
+            x,
+            y,
+            zoom,
+            theme,
+            tour_seconds,
+        } => {
+            s.camera = CameraState {
+                x,
+                y,
+                zoom,
+                theme,
+                tour_seconds,
+            }
+        }
         Error { message } => s.active_mut().status = message,
         ContextAction {
             action,

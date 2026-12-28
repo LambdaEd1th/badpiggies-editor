@@ -115,6 +115,9 @@ impl LevelRenderer {
         self.hovered_rotation_handle = None;
         self.hovered_scale_handle = None;
         self.route_node_hovered = None;
+        if self.playing_camera_tour() {
+            return;
+        }
 
         if response.interact_pointer_pos().is_some() {
             self.touch_input_active =

@@ -1,5 +1,9 @@
 use std::collections::BTreeSet;
 
+pub(crate) mod camera;
+pub(crate) mod guides;
+use badpiggies_editor_core::renderer_protocol::CameraAction;
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod canvas_message;
 
@@ -30,6 +34,7 @@ const UNDO_LIMIT: usize = 100;
 struct Snapshot {
     level: LevelData,
     selected: BTreeSet<ObjectIndex>,
+    keyframe: usize,
 }
 
 #[derive(Clone, Default)]
@@ -180,6 +185,8 @@ impl SaveDocument {
 
 #[derive(Clone)]
 pub struct Tab {
+    pub keyframe: usize,
+    pub(crate) guides: guides::Guides,
     pub level: Option<LevelData>,
     pub save: Option<SaveDocument>,
     pub file_name: String,
@@ -206,6 +213,8 @@ impl Tab {
     }
     fn empty(index: usize) -> Self {
         Self {
+            keyframe: 0,
+            guides: guides::Guides::default(),
             level: Some(LevelData::default()),
             save: None,
             file_name: format!("Untitled {index}"),
@@ -236,6 +245,7 @@ impl Tab {
 
     pub fn is_empty_untitled(&self) -> bool {
         !self.workspace_placeholder
+            && self.guides.images.is_empty()
             && !self.dirty
             && self.save.is_none()
             && self.file_name.starts_with("Untitled")
@@ -273,6 +283,7 @@ impl Tab {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CameraState {
+    pub tour_seconds: Option<f32>,
     pub x: f32,
     pub y: f32,
     pub zoom: f32,
@@ -323,6 +334,7 @@ pub struct EditorState {
     pub show_ground: bool,
     pub show_terrain_triangles: bool,
     pub show_preview_route: bool,
+    pub show_references: bool,
     pub show_tools: bool,
     pub show_preview_controls: bool,
     pub cursor_mode: CursorModeState,
@@ -337,8 +349,10 @@ pub struct EditorState {
     pub mobile_panel: Option<MobilePanel>,
     pub modal: Option<Modal>,
     pub camera: CameraState,
+    pub viewport: [f32; 2],
     pub clipboard: Option<Clipboard>,
     pub camera_command: u64,
+    camera_action: CameraAction,
     pub add_object: AddObjectDraft,
     pub pending_delete: Vec<ObjectIndex>,
     pub pending_preview_state: Option<PreviewState>,
@@ -546,6 +560,7 @@ impl EditorState {
             show_ground: false,
             show_terrain_triangles: false,
             show_preview_route: false,
+            show_references: false,
             show_tools: true,
             show_preview_controls: true,
             cursor_mode: CursorModeState::Select,
@@ -559,12 +574,14 @@ impl EditorState {
             menu_open: None,
             mobile_panel: None,
             modal: None,
+            viewport: [0.; 2],
             camera: CameraState {
                 zoom: 40.0,
                 ..Default::default()
             },
             clipboard: None,
             camera_command: 0,
+            camera_action: CameraAction::Fit,
             add_object: AddObjectDraft::default(),
             pending_delete: Vec::new(),
             pending_preview_state: None,
@@ -693,6 +710,8 @@ impl EditorState {
 
     pub fn load_level(&mut self, name: String, level: LevelData) {
         let tab = Tab {
+            keyframe: 0,
+            guides: guides::Guides::default(),
             level: Some(level),
             save: None,
             file_name: name,
@@ -725,6 +744,8 @@ impl EditorState {
             Err(error) => (None, Some(error)),
         };
         let tab = Tab {
+            keyframe: 0,
+            guides: guides::Guides::default(),
             level: None,
             save: Some(SaveDocument {
                 xml,
@@ -810,6 +831,7 @@ impl EditorState {
         tab.history.undo.push(Snapshot {
             level,
             selected: tab.selected.clone(),
+            keyframe: tab.keyframe,
         });
         if tab.history.undo.len() > UNDO_LIMIT {
             tab.history.undo.remove(0);
@@ -843,10 +865,12 @@ impl EditorState {
             tab.history.redo.push(Snapshot {
                 level,
                 selected: tab.selected.clone(),
+                keyframe: tab.keyframe,
             });
         }
         tab.level = Some(snapshot.level);
         tab.selected = snapshot.selected;
+        tab.keyframe = snapshot.keyframe;
         tab.mark_changed();
     }
 
@@ -863,10 +887,12 @@ impl EditorState {
             tab.history.undo.push(Snapshot {
                 level,
                 selected: tab.selected.clone(),
+                keyframe: tab.keyframe,
             });
         }
         tab.level = Some(snapshot.level);
         tab.selected = snapshot.selected;
+        tab.keyframe = snapshot.keyframe;
         tab.mark_changed();
     }
 
@@ -1801,7 +1827,7 @@ impl EditorState {
         if self.active().level.is_none() {
             return;
         }
-        self.camera_command = self.camera_command.wrapping_add(1);
+        self.request_camera(CameraAction::Fit);
     }
 
     pub fn current_level_warnings(&self) -> Vec<LevelWarning> {
@@ -1837,12 +1863,6 @@ impl EditorState {
             "initial_view" => update_initial_view_bounds_in_level(level, bounds),
             "construction_view" => update_construction_view_bounds_in_level(level, bounds),
             _ => update_camera_limits_in_level(level, bounds),
-        });
-    }
-
-    pub fn update_route_node(&mut self, index: usize, position: Vec2) {
-        self.mutate_level(|level| {
-            update_camera_preview_control_point_in_level(level, index, position);
         });
     }
 
@@ -2005,44 +2025,6 @@ fn update_construction_view_bounds_in_level(level: &mut LevelData, vals: [f32; 4
     write_override_nodes(prefab, &nodes);
 }
 
-fn update_camera_preview_control_point_in_level(
-    level: &mut LevelData,
-    index: usize,
-    position: Vec2,
-) {
-    let Some(prefab) = find_prefab_mut(level, "CameraSystem") else {
-        return;
-    };
-    let mut nodes = prefab
-        .override_data
-        .as_ref()
-        .map(|data| parse_override_text(&data.raw_text))
-        .unwrap_or_default();
-    let camera_system = ensure_game_object_node(&mut nodes, "CameraSystem");
-    let owner = if camera_system.child("GameObject", "GameCamera").is_some() {
-        camera_system
-            .child_mut("GameObject", "GameCamera")
-            .expect("GameCamera child exists")
-    } else {
-        camera_system
-    };
-    let preview = ensure_component_node(owner, "CameraPreview");
-    let points = ensure_child_node(preview, "Array", "m_controlPoints");
-    let existing_size = points
-        .child("ArraySize", "size")
-        .and_then(|node| node.value.as_deref())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_default();
-    ensure_child_node(points, "ArraySize", "size").value =
-        Some(existing_size.max(index + 1).to_string());
-    let element = ensure_child_node(points, "Element", &index.to_string());
-    let data = ensure_child_node(element, "Generic", "data");
-    let node_position = ensure_child_node(data, "Vector2", "position");
-    set_float_child(node_position, "x", position.x);
-    set_float_child(node_position, "y", position.y);
-    write_override_nodes(prefab, &nodes);
-}
-
 fn find_prefab_mut<'a>(level: &'a mut LevelData, name: &str) -> Option<&'a mut PrefabInstance> {
     level.objects.iter_mut().find_map(|object| match object {
         LevelObject::Prefab(prefab) if prefab.name == name => Some(prefab),
@@ -2178,7 +2160,7 @@ mod tests {
 
     static INIT_ASSETS: Once = Once::new();
 
-    fn editor() -> EditorState {
+    pub(super) fn editor() -> EditorState {
         INIT_ASSETS.call_once(|| {
             crate::platform::runtime_assets::preload_required_runtime_assets()
                 .expect("load runtime assets for editor state tests");
@@ -2689,7 +2671,7 @@ mod tests {
         editor.terrain_texture_index = 0;
         editor.terrain_has_collider = false;
 
-        let scene = editor.canvas_scene();
+        let scene = editor.canvas_scene().view;
         assert!(!scene.construction_grid);
         assert!(!scene.dark_overlay);
         assert!(scene.ground);
@@ -2738,6 +2720,7 @@ mod tests {
 
         let scene_anchor = editor
             .canvas_scene()
+            .view
             .terrain_continuation_anchor
             .expect("scene continuation anchor");
         let view_anchor = editor
@@ -2956,34 +2939,18 @@ fn sync_override_transforms(level: &mut LevelData, indices: &[ObjectIndex]) {
 
 #[derive(Serialize)]
 pub struct CanvasScene {
-    pub labels: &'static badpiggies_editor_core::renderer_protocol::ViewportLabels,
     pub document_key: String,
     pub revision: u64,
     pub file_name: String,
     pub level: Option<LevelData>,
-    pub selected: Vec<ObjectIndex>,
-    pub camera_command: u64,
-    pub grid: bool,
-    pub background: bool,
-    pub construction_grid: bool,
-    pub dark_overlay: bool,
-    pub ground: bool,
-    pub terrain_triangles: bool,
-    pub preview_route: bool,
-    pub cursor_mode: &'static str,
-    pub preview_state: &'static str,
-    pub night_vision: bool,
-    pub terrain_draw_mode: &'static str,
-    pub terrain_preset: Option<&'static str>,
-    pub terrain_curve_segments: usize,
-    pub terrain_texture_index: usize,
-    pub terrain_has_collider: bool,
-    pub terrain_continuation_anchor: Option<Vec2>,
-    pub has_clipboard: bool,
+    #[serde(flatten)]
+    pub view: CanvasView,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
 pub struct CanvasView {
+    pub camera_action: CameraAction,
+    pub selected_keyframe: Option<usize>,
     pub labels: &'static badpiggies_editor_core::renderer_protocol::ViewportLabels,
     pub selected: Vec<ObjectIndex>,
     pub camera_command: u64,
@@ -3014,28 +2981,7 @@ impl CanvasScene {
             revision: self.revision,
             file_name: self.file_name,
             level: self.level,
-            view: badpiggies_editor_renderer::ViewPayload {
-                labels: self.labels.clone(),
-                selected: self.selected,
-                grid: self.grid,
-                background: self.background,
-                construction_grid: self.construction_grid,
-                dark_overlay: self.dark_overlay,
-                ground: self.ground,
-                terrain_triangles: self.terrain_triangles,
-                preview_route: self.preview_route,
-                cursor_mode: self.cursor_mode.to_string(),
-                preview_state: self.preview_state.to_string(),
-                night_vision: self.night_vision,
-                terrain_draw_mode: self.terrain_draw_mode.to_string(),
-                terrain_preset: self.terrain_preset.map(str::to_string),
-                terrain_curve_segments: self.terrain_curve_segments,
-                terrain_texture_index: self.terrain_texture_index,
-                terrain_has_collider: self.terrain_has_collider,
-                terrain_continuation_anchor: self.terrain_continuation_anchor,
-                has_clipboard: self.has_clipboard,
-                camera_command: self.camera_command,
-            },
+            view: self.view.into_renderer_payload(),
         }
     }
 }
@@ -3044,6 +2990,8 @@ impl CanvasScene {
 impl CanvasView {
     pub fn into_renderer_payload(self) -> badpiggies_editor_renderer::ViewPayload {
         badpiggies_editor_renderer::ViewPayload {
+            camera_action: self.camera_action,
+            selected_keyframe: self.selected_keyframe,
             labels: self.labels.clone(),
             selected: self.selected,
             grid: self.grid,
@@ -3105,6 +3053,8 @@ impl EditorState {
     pub fn canvas_view(&self) -> CanvasView {
         let tab = self.active();
         CanvasView {
+            camera_action: self.camera_action,
+            selected_keyframe: self.show_preview_route.then_some(tab.keyframe),
             labels: &self.language.i18n().viewport,
             selected: tab.selected.iter().copied().collect(),
             camera_command: self.camera_command,
@@ -3131,30 +3081,11 @@ impl EditorState {
     pub fn canvas_scene(&self) -> CanvasScene {
         let tab = self.active();
         CanvasScene {
-            labels: &self.language.i18n().viewport,
             document_key: format!("{}:{}", self.active_tab, tab.file_name),
             revision: tab.revision,
             file_name: tab.file_name.clone(),
             level: tab.level.clone(),
-            selected: tab.selected.iter().copied().collect(),
-            camera_command: self.camera_command,
-            grid: self.show_grid,
-            background: self.show_background,
-            construction_grid: self.show_construction_grid,
-            dark_overlay: self.show_dark_overlay,
-            ground: self.show_ground,
-            terrain_triangles: self.show_terrain_triangles,
-            preview_route: self.show_preview_route,
-            cursor_mode: self.cursor_mode.code(),
-            preview_state: self.preview_state.code(),
-            night_vision: self.night_vision,
-            terrain_draw_mode: self.terrain_draw_mode.code(),
-            terrain_preset: self.terrain_preset.map(TerrainPresetState::code),
-            terrain_curve_segments: self.terrain_curve_segments,
-            terrain_texture_index: self.terrain_texture_index,
-            terrain_has_collider: self.terrain_has_collider,
-            terrain_continuation_anchor: self.terrain_continuation_anchor(),
-            has_clipboard: self.clipboard.is_some(),
+            view: self.canvas_view(),
         }
     }
 }

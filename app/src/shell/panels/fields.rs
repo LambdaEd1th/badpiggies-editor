@@ -42,7 +42,7 @@ pub(super) fn text_field(
     )
 }
 
-pub(super) fn number(
+pub(in crate::shell) fn number(
     p: Palette,
     title: String,
     step: f64,
@@ -83,6 +83,37 @@ pub(super) fn number(
         })
 }
 
+pub(in crate::shell) fn opacity(
+    p: Palette,
+    title: String,
+    get: impl Fn() -> f32 + 'static,
+    set: impl Fn(f32) + 'static,
+) -> impl IntoElement {
+    nsh_base::slider()
+        .min(0.)
+        .max(1.)
+        .step(0.01)
+        .accessibility_label(title)
+        .value(move || nsh_base::SliderValue::Single(get() as f64))
+        .h(px(height()))
+        .flex_1()
+        .min_w(px(0.))
+        .justify_center()
+        .px(px(9.))
+        .track_style(|s| s.h(px(32.)).justify_center())
+        .indicator_style(move |s| s.h(px(12.)).rounded(px(6.)).bg(rgb(p.control)))
+        .range_style(move |s| s.bg(rgb(p.accent)).rounded(px(6.)))
+        .thumb_style(move |s| {
+            s.w(px(8.))
+                .h(px(32.))
+                .rounded(px(4.))
+                .border_2()
+                .border_color(rgb(p.surface))
+                .bg(rgb(p.accent))
+        })
+        .on_change(move |v: &nsh_base::SliderValue| set(v.start() as f32))
+}
+
 pub(super) fn vector(
     p: Palette,
     title: String,
@@ -119,7 +150,7 @@ pub(super) fn dropdown(title: String) -> nsh_base::SelectElement {
         .item_class("focus:bg-accent")
 }
 
-pub(super) fn select(
+pub(in crate::shell) fn select(
     p: Palette,
     t: &'static I18n,
     title: String,

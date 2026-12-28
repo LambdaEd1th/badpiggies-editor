@@ -1,6 +1,8 @@
 use super::*;
 use crate::editor_state::{CursorModeState, PreviewState};
 mod context;
+mod guide_bar;
+mod guides;
 mod saves;
 use context::{Popup, context_action, context_popup};
 mod tools;
@@ -46,15 +48,29 @@ pub(super) fn stage(state: Model, language: Memo<Language>) -> impl IntoElement 
         let base = base.child(desktop::surface(state));
         #[cfg(target_arch = "wasm32")]
         let base = base.child(web::surface(state, false));
-        base.child(dynamic(move || {
-            tools::editing(state, Palette::new(dark()), language.get().i18n())
-        }))
-        .child(dynamic(move || {
-            tools::preview(state, Palette::new(dark()), language.get().i18n())
-        }))
-        .child(dynamic(move || {
-            tools::warnings(state, Palette::new(dark()), language.get().i18n())
-        }))
+        let canvas = base
+            .on_layout(move |b: &Bounds<Points>| {
+                let size = [b.size.width.0, b.size.height.0];
+                if state.with_untracked(|s| s.viewport != size) {
+                    state.update(|s| s.viewport = size);
+                }
+            })
+            .child(guides::overlay(state))
+            .child(dynamic(move || {
+                tools::editing(state, Palette::new(dark()), language.get().i18n())
+            }))
+            .child(dynamic(move || {
+                tools::preview(state, Palette::new(dark()), language.get().i18n())
+            }))
+            .child(dynamic(move || {
+                tools::warnings(state, Palette::new(dark()), language.get().i18n())
+            }));
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(guide_bar::bar(state, language))
+            .child(canvas)
     })
 }
 

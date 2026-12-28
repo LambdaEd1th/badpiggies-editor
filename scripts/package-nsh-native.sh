@@ -49,7 +49,8 @@ case "$target" in
     executable="$resources/BadPiggiesEditor"
     ;;
   windows)
-    unzip -q "$archive" -d "$stage/installed"
+    mkdir "$stage/installed"
+    "$(cygpath -S)/tar.exe" -xf "$archive" -C "$stage/installed"
     resources="$stage/installed/$name"
     executable="$resources/$name.exe"
     ;;

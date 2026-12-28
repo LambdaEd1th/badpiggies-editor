@@ -76,6 +76,7 @@ function mountContraptionPreview(canvas, dispatch) {
             resizeObserver = null;
             disconnectObserver?.disconnect();
             disconnectObserver = null;
+            currentCanvas?.remove();
             handle?.destroy();
             handle = null;
             if (window.bpContraptionPreview === runtime) {
@@ -120,7 +121,7 @@ function mountContraptionPreview(canvas, dispatch) {
         currentCanvas.classList.add("renderer-ready");
         send({ type: "ready" });
       } catch (error) {
-        reportError(error);
+        if (!destroyed) reportError(error);
       }
     }
     void start();

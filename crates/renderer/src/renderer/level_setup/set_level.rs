@@ -6,6 +6,7 @@ use std::rc::Rc;
 use rayon::prelude::*;
 
 use crate::data::assets;
+use crate::domain::level::refs::{get_prefab_override, has_prefab_catalog};
 use crate::domain::types::{LevelData, LevelObject, Vec2, Vec3};
 
 use super::super::LevelRenderer;
@@ -106,18 +107,24 @@ impl LevelRenderer {
 
         // Compute world positions and pure CPU draw data before touching wgpu resources.
         let level_key = self.level_key.clone();
+        let has_loader = has_prefab_catalog(&level_key);
         let prepare_object = |(idx, obj): (usize, &LevelObject)| {
             let world_pos = compute_world_position(level, idx);
             match obj {
                 LevelObject::Prefab(prefab) => {
-                    let resolved_name = crate::domain::level::refs::get_prefab_override(
-                        &level_key,
-                        prefab.prefab_index,
-                    );
+                    let resolved_name = get_prefab_override(&level_key, prefab.prefab_index);
                     let terrain = prefab.terrain_data.is_some().then(|| {
                         terrain::build_terrain(prefab, world_pos, &level_key, resolved_name, idx)
                     });
-                    let sprite = sprites::build_sprite(prefab, world_pos, idx, resolved_name);
+                    // Never preview an instance name as a real asset for a known bad index.
+                    let marker = (has_loader && resolved_name.is_none() && terrain.is_none())
+                        .then(|| format!("?#{}", prefab.prefab_index));
+                    let sprite = sprites::build_sprite(
+                        prefab,
+                        world_pos,
+                        idx,
+                        resolved_name.or(marker.as_deref()),
+                    );
                     (idx, world_pos, terrain, Some(sprite))
                 }
                 LevelObject::Parent(_) => (idx, world_pos, None, None),

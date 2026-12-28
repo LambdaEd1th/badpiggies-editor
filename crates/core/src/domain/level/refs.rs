@@ -1144,6 +1144,24 @@ pub fn prefab_catalog(level_key: &str) -> Vec<(i16, &'static str)> {
     entries
 }
 
+pub fn has_prefab_catalog(level_key: &str) -> bool {
+    data().prefabs.get(level_key).is_some_and(|p| !p.is_empty())
+}
+
+/// Distinguish the name of an unavailable prefab from a custom instance name.
+pub fn is_known_prefab_name(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            data()
+                .prefabs
+                .values()
+                .flat_map(|p| p.values().map(String::as_str))
+                .collect()
+        })
+        .contains(name)
+}
+
 /// Find the lowest loader prefab index whose resolved name exactly matches `name`.
 pub fn prefab_index_for_name(level_key: &str, name: &str) -> Option<i16> {
     data()

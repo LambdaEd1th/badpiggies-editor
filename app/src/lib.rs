@@ -3,18 +3,7 @@ mod cli;
 mod dialog_content;
 pub mod editor_state;
 pub mod i18n;
-pub mod platform {
-    #[cfg(target_arch = "wasm32")]
-    pub mod download;
-    pub mod logs;
-    pub mod preferences;
-    pub mod processing;
-    pub mod runtime_assets;
-}
-#[cfg(target_arch = "wasm32")]
-mod app_view {
-    pub const APP_ASSETS: &str = "./assets";
-}
+pub mod platform;
 mod shell;
 
 use nsh_core::prelude::*;

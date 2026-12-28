@@ -278,11 +278,6 @@ pub struct CameraState {
     pub theme: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CanvasPointerState {
-    pub world: Option<Vec2>,
-}
-
 #[derive(Clone)]
 pub struct Clipboard {
     subtrees: Vec<Vec<LevelObject>>,
@@ -323,8 +318,6 @@ pub struct EditorState {
     pub pending_delete: Vec<ObjectIndex>,
     pub pending_preview_state: Option<PreviewState>,
     pub unity_bundle: Option<UnityBundleDocument>,
-    pub tree_dragging: Option<ObjectIndex>,
-    pub tab_dragging: Option<usize>,
     pub pending_close: Option<usize>,
     selection_anchor: Option<ObjectIndex>,
 }
@@ -486,14 +479,6 @@ impl ThemePreference {
             Self::Dark => "dark",
         }
     }
-
-    pub const fn shell_class(self) -> &'static str {
-        match self {
-            Self::System => "app-shell system-theme",
-            Self::Light => "app-shell light-theme",
-            Self::Dark => "app-shell dark-theme",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -559,8 +544,6 @@ impl EditorState {
             pending_delete: Vec::new(),
             pending_preview_state: None,
             unity_bundle: None,
-            tree_dragging: None,
-            tab_dragging: None,
             pending_close: None,
             selection_anchor: None,
         }
@@ -2183,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_preferences_map_to_storage_codes_and_shell_classes() {
+    fn theme_preferences_round_trip_through_storage_codes() {
         assert_eq!(
             ThemePreference::from_code("system"),
             ThemePreference::System
@@ -2194,8 +2177,9 @@ mod tests {
             ThemePreference::from_code("unknown"),
             ThemePreference::System
         );
-        assert_eq!(ThemePreference::Light.code(), "light");
-        assert_eq!(ThemePreference::Dark.shell_class(), "app-shell dark-theme");
+        for theme in ThemePreference::ALL {
+            assert_eq!(ThemePreference::from_code(theme.code()), theme);
+        }
     }
 
     #[test]

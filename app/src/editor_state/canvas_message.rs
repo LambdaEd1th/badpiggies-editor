@@ -82,3 +82,30 @@ pub(crate) enum CanvasMessage {
         message: String,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CanvasMessage;
+
+    #[test]
+    fn pointer_world_events_decode_positions_and_leave_state() {
+        let position =
+            serde_json::from_str::<CanvasMessage>(r#"{"type":"pointer_world","x":1.25,"y":-2.5}"#)
+                .expect("pointer position event");
+        assert!(matches!(
+            position,
+            CanvasMessage::PointerWorld {
+                x: Some(1.25),
+                y: Some(-2.5)
+            }
+        ));
+
+        let leave =
+            serde_json::from_str::<CanvasMessage>(r#"{"type":"pointer_world","x":null,"y":null}"#)
+                .expect("pointer leave event");
+        assert!(matches!(
+            leave,
+            CanvasMessage::PointerWorld { x: None, y: None }
+        ));
+    }
+}

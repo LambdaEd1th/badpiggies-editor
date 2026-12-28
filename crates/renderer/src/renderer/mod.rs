@@ -179,7 +179,7 @@ pub struct LevelRenderer {
     pub box_select_result: Option<BoxSelectResult>,
     /// Object-oriented context-menu action requested this frame.
     pub context_action: Option<CanvasContextAction>,
-    /// Menu description handed to the Dioxus DOM layer after a secondary click.
+    /// Menu description sent to the editor after a secondary click.
     pub context_menu_request: Option<CanvasContextMenuRequest>,
     /// Object that should become selected due to a viewport context-menu click.
     pub context_selected_object: Option<ObjectIndex>,

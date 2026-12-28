@@ -1,7 +1,7 @@
 use wasm_bindgen::JsValue;
 use web_sys::{Blob, Url};
 
-pub fn object_url(bytes: &[u8]) -> Result<String, String> {
+fn object_url(bytes: &[u8]) -> Result<String, String> {
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
     let blob = Blob::new_with_u8_array_sequence(&parts).map_err(js_error)?;
     Url::create_object_url_with_blob(&blob).map_err(js_error)

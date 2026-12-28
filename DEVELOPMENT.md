@@ -91,13 +91,12 @@ NSH_URL=http://127.0.0.1:8080 \
 ```
 
 Set `UI_CASES=viewportDrag,smoke` to run a subset. Screenshots go to
-`target/ui-comparison/`. For an optional comparison, set `DIOXUS_URL` to the
-served Dioxus reference build. See [CI](.github/workflows/ci.yml) for its build command.
+`target/ui-tests/`.
 
 On macOS, run the AppKit tests with `nsh` on `PATH`:
 
 ```bash
-mkdir -p target/ui-comparison
+mkdir -p target/ui-tests
 cd app
 BP_EDITOR_RUNTIME_ASSETS_DIR="$PWD/assets" nsh test MacWorkspace.test.ts --target macos --release --headless
 ```
@@ -108,5 +107,5 @@ portal, Mesa, AT-SPI, Pillow, ImageMagick, Openbox, xdotool and xclip:
 ```bash
 cargo build -p badpiggies-editor-app
 /usr/bin/python3 scripts/ui-tests/linux-native.py target/debug/badpiggies-editor \
-  crates/core/tests/fixtures/v2.3.6/levels/Level_05_data.bytes target/ui-comparison
+  crates/core/tests/fixtures/v2.3.6/levels/Level_05_data.bytes target/ui-tests
 ```

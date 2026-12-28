@@ -140,11 +140,8 @@ impl WorkerClient {
 
 #[cfg(target_arch = "wasm32")]
 fn processing_worker_url() -> String {
-    let asset_root = crate::app_view::APP_ASSETS.to_string();
-    format!(
-        "{}/worker/badpiggies-worker.js?v={PROCESSING_WORKER_VERSION}",
-        asset_root.trim_end_matches('/')
-    )
+    use super::runtime_assets::WEB_ASSETS;
+    format!("{WEB_ASSETS}/worker/badpiggies-worker.js?v={PROCESSING_WORKER_VERSION}")
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -12,10 +12,6 @@ default-run = "badpiggies-editor"
 name = "badpiggies-editor"
 path = "src/main.rs"
 
-[features]
-# dx enables "web" for the optional Dioxus comparison build.
-web = ["dep:dioxus", "dep:dioxus-html", "dep:dioxus-free-icons", "dep:console_error_panic_hook", "dep:ropey", "web-sys/HtmlAnchorElement"]
-
 [dependencies]
 nsh-core = { version = "=0.11.1", features = ["svg"] }
 nsh-base = { version = "=0.11.1", default-features = false, features = ["editor", "highlight"] }
@@ -50,11 +46,6 @@ wgpu = "31"
 nsh-platform-macos = { version = "=0.11.1", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-dioxus-free-icons = { version = "0.10", optional = true, features = ["lucide"] }
-dioxus-html = { version = "0.7.10", optional = true }
-console_error_panic_hook = { version = "0.1", optional = true }
-dioxus = { version = "0.7.10", optional = true, default-features = false, features = ["web"] }
-ropey = { version = "1.6.1", optional = true }
 js-sys = "0.3"
 futures-util = "0.3"
 serde-wasm-bindgen = "0.6"
@@ -62,31 +53,19 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "Blob",
-    "ClipboardEvent",
-    "DataTransfer",
-    "DataTransferItem",
-    "DataTransferItemList",
     "Document",
     "Element",
-    "DragEvent",
-    "Event",
-    "File",
-    "FileList",
-    "FileReader",
     "HtmlCanvasElement",
     "HtmlHeadElement",
     "HtmlScriptElement",
     "HtmlElement",
-    "HtmlInputElement",
     "Location",
     "MessageEvent",
     "Navigator",
     "Response",
-    "Storage",
     "Url",
     "Window",
     "Worker",
     "WorkerOptions",
     "WorkerType",
-    "console",
 ] }

@@ -1,5 +1,8 @@
 use badpiggies_editor_core::data::runtime_assets::install_runtime_assets;
 
+#[cfg(target_arch = "wasm32")]
+pub(super) const WEB_ASSETS: &str = "./assets";
+
 pub const REQUIRED_RUNTIME_ASSETS: &[&str] = &[
     "data/Bad-Piggies-2.3.6-Unity-Windows.unitypackage",
     "ui/app-icon.png",
@@ -166,12 +169,10 @@ where
     use wasm_bindgen_futures::JsFuture;
 
     let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_string())?;
-    let asset_root = crate::app_view::APP_ASSETS.to_string();
-    let asset_root = asset_root.trim_end_matches('/');
     let host = &window;
     let mut requests = stream::iter(REQUIRED_RUNTIME_ASSETS.iter().copied())
         .map(|relative| async move {
-            let bytes = fetch_runtime_asset(host, &format!("{asset_root}/{relative}")).await;
+            let bytes = fetch_runtime_asset(host, &format!("{WEB_ASSETS}/{relative}")).await;
             (relative, bytes)
         })
         .buffer_unordered(4);
@@ -221,14 +222,14 @@ where
             script.set_onerror(Some(&reject));
         });
         script.set_src(&format!(
-            "{asset_root}/{name}?v={}",
+            "{WEB_ASSETS}/{name}?v={}",
             env!("CARGO_PKG_VERSION")
         ));
         head.append_child(&script).map_err(|e| format!("{e:?}"))?;
         let result = JsFuture::from(loaded).await;
         script.set_onload(None);
         script.set_onerror(None);
-        result.map_err(|_| format!("failed to load {asset_root}/{name}"))?;
+        result.map_err(|_| format!("failed to load {WEB_ASSETS}/{name}"))?;
     }
     install_runtime_assets(assets);
     Ok(())

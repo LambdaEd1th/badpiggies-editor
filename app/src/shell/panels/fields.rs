@@ -52,7 +52,7 @@ pub(super) fn number(
     let h = height();
     nsh_base::number_input()
         .accessibility_label(title)
-        // Preserve the shortest f32 spelling shown in the reference frontend.
+        // Use the shortest round-tripping f32 representation.
         .value(move || get().to_string().parse::<f64>().ok())
         .step(step)
         .controls_right(true)

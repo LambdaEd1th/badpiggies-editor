@@ -7,8 +7,7 @@ const { chromium } = require("playwright-core");
 const { PNG } = require("pngjs");
 
 const shell = process.env.NSH_URL || "http://127.0.0.1:8937";
-const reference = process.env.DIOXUS_URL;
-const output = path.resolve(__dirname, "../../target/ui-comparison");
+const output = path.resolve(__dirname, "../../target/ui-tests");
 
 async function expectSyntaxColors(page, words) {
   // NSH tokenizes asynchronously. Check the actual runs on one line, not the input proxy.
@@ -39,22 +38,19 @@ async function captureLevel(canvas, filename = "level-canvas.png") {
   throw new Error("The level did not produce a textured frame");
 }
 
-async function drawTools(page, name) {
+async function drawTools(page) {
   await page.getByRole("button", { name: "Draw Terrain (P)", exact: true }).click();
-  const tools = name === "shell" ? page.getByTestId("stage-tools") : page.getByLabel("Editor tools", { exact: true });
+  const tools = page.getByTestId("stage-tools");
   await tools.getByRole("button", { name: "Rectangle", exact: true }).waitFor();
   await page.mouse.move(0, 0);
-  const bytes = await tools.screenshot({ path: path.join(output, name + "-draw-tools.png") });
-  if (name === "shell") {
-    const count = tools.getByRole("textbox", { name: "Curve Nodes", exact: true });
-    const initial = Number(await count.inputValue());
-    await count.press("ArrowUp");
-    assert.equal(Number(await count.inputValue()), initial + 1);
-    await count.press("ArrowDown");
-    assert.equal(Number(await count.inputValue()), initial);
-  }
+  await tools.screenshot({ path: path.join(output, "shell-draw-tools.png") });
+  const count = tools.getByRole("textbox", { name: "Curve Nodes", exact: true });
+  const initial = Number(await count.inputValue());
+  await count.press("ArrowUp");
+  assert.equal(Number(await count.inputValue()), initial + 1);
+  await count.press("ArrowDown");
+  assert.equal(Number(await count.inputValue()), initial);
   await tools.getByRole("button", { name: "Select (V)", exact: true }).click();
-  return bytes;
 }
 
 async function dragBetween(page, from, to) {
@@ -66,48 +62,26 @@ async function dragBetween(page, from, to) {
   await page.mouse.up();
 }
 
-async function snapshot(browser, url, name, viewport, settings, colorScheme) {
+async function snapshot(browser, name, viewport, settings, colorScheme) {
   const page = await browser.newPage({ viewport, locale: "en-US", colorScheme });
   try {
-    await page.goto(url);
-    if (name.startsWith("shell-")) {
-      await page.getByTestId("empty-workspace").waitFor();
-      await page.getByTestId("open-file").waitFor();
-      await page.waitForFunction(() => [...document.images].some(i => i.naturalWidth >= 700 && i.clientWidth > 120));
-      assert.equal(await page.getByTestId("objects-pane").count(), 0);
-    } else {
-      await page.getByText(/Drop a level or save|Drag and drop|拖放关卡/i).first().waitFor();
-    }
+    await page.goto(shell);
+    await page.getByTestId("empty-workspace").waitFor();
+    await page.getByTestId("open-file").waitFor();
+    await page.waitForFunction(() => [...document.images].some(i => i.naturalWidth >= 700 && i.clientWidth > 120));
+    assert.equal(await page.getByTestId("objects-pane").count(), 0);
     if (settings) {
       await page.getByRole("button", { name: /^(Settings|设置)$/ }).click();
       await page.getByText("LambdaEd1th", { exact: true }).waitFor();
     }
     await page.evaluate(() => document.fonts.ready);
     await page.mouse.move(0, 0);
-    // Let the reference view finish its entry animation before comparing.
-    await page.waitForTimeout(400);
     const width = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(width <= viewport.width, name + " overflows horizontally");
-    return await page.screenshot({ path: path.join(output, name + ".png") });
+    await page.screenshot({ path: path.join(output, name + ".png"), animations: "disabled" });
   } finally {
     await page.close();
   }
-}
-
-function pixelDifference(a, b) {
-  const x = PNG.sync.read(a), y = PNG.sync.read(b);
-  // Resized panels have a different footprint. Count non-overlapping pixels
-  // as changed and compare the intersection without stretching either image.
-  const w = Math.min(x.width, y.width), h = Math.min(x.height, y.height);
-  const union = x.width * x.height + y.width * y.height - w * h;
-  let changed = union - w * h;
-  for (let row = 0; row < h; row++) {
-    for (let col = 0; col < w; col++) {
-      const i = 4 * (row * x.width + col), j = 4 * (row * y.width + col);
-      if ([0, 1, 2].some(c => Math.abs(x.data[i+c] - y.data[j+c]) > 16)) changed++;
-    }
-  }
-  return +(100 * changed / union).toFixed(2);
 }
 
 async function switchLanguage(browser) {
@@ -162,8 +136,7 @@ async function applicationLogs(browser) {
 }
 
 async function smoke(browser) {
-  const options = { viewport: { width: 1440, height: 900 }, locale: "en-US", colorScheme: "dark" };
-  const page = await browser.newPage(options);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "en-US", colorScheme: "dark" });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   const button = name => page.getByRole("button", { name, exact: true });
@@ -219,26 +192,8 @@ async function smoke(browser) {
       const terrain = object("e2dTerrainBase");
       const pane = page.getByTestId("properties-pane");
       await page.mouse.move(0, 0);
-      const after = await pane.screenshot({ path: path.join(output, "shell-terrain-pane.png") });
-      const afterTools = await drawTools(page, "shell");
-      if (reference) {
-        const ref = await browser.newPage(options);
-        try {
-          await ref.goto(reference);
-          await ref.getByRole("button", { name: /^(File|文件)$/ }).click();
-          await ref.locator(".file-menu-item").filter({ hasText: /Open Level File|打开关卡文件/ })
-            .locator("input").setInputFiles(path.resolve(process.env.LEVEL_FIXTURE));
-          await ref.locator(".tree-row").filter({ hasText: "e2dTerrainBase" }).first().click();
-          await ref.getByText(/^(Terrain Data|地形数据)$/).waitFor();
-          await captureLevel(ref.locator("#editor-canvas.renderer-ready"), "reference-level-canvas.png");
-          await ref.mouse.move(0, 0);
-          const before = await ref.locator(".properties-pane").screenshot({ path: path.join(output, "reference-terrain-pane.png") });
-          console.log("terrain inspector (panel only): " + pixelDifference(after, before) + "% of pixels differ by >16 on an RGB channel");
-          console.log("terrain drawing tools: " + pixelDifference(afterTools, await drawTools(ref, "reference")) + "% of pixels differ by >16 on an RGB channel");
-        } finally {
-          await ref.close();
-        }
-      }
+      await pane.screenshot({ path: path.join(output, "shell-terrain-pane.png") });
+      await drawTools(page);
       const position = pane.getByRole("spinbutton").getByRole("textbox", { name: /^(Position|位置) X$/ });
       await position.fill("12.5");
       await position.press("ArrowUp");
@@ -693,91 +648,79 @@ async function mobileControls(browser) {
   }
 }
 
-async function saveTableComparison(browser) {
+async function saveTable(browser) {
   const file = {
     name: "Progress.xml", mimeType: "application/xml",
     buffer: await fs.readFile(path.join(__dirname, "fixtures/Progress.xml")),
   };
-  let baseline;
-  for (const [name, url] of [["reference", reference], ["shell", shell]]) {
-    if (!url) continue;
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "en-US", colorScheme: "dark" });
-    try {
-      await page.goto(url);
-      await page.getByRole("button", { name: "File", exact: true }).click();
-      if (name === "reference") {
-        await page.locator(".file-menu-item").filter({ hasText: "Import XML Save" }).locator("input").setInputFiles(file);
-      } else {
-        const chooser = page.waitForEvent("filechooser");
-        await page.getByRole("menuitem", { name: /^Import XML Save/ }).click();
-        await (await chooser).setFiles(file);
-      }
-      await page.getByRole(name === "shell" ? "tab" : "button", { name: "Table", exact: true }).click();
-      await page.waitForFunction(() => [...document.querySelectorAll("input")].some(i => i.value === "coins"));
-      await page.mouse.move(0, 0);
-      const bytes = await page.screenshot({ path: path.join(output, name + "-save-table.png") });
-      if (baseline) console.log("save table: " + pixelDifference(bytes, baseline) + "% of pixels differ by >16 on an RGB channel");
-      baseline = bytes;
-      if (name === "shell") {
-        const duplicate = page.getByRole("button", { name: "Duplicate", exact: true });
-        assert.ok(await duplicate.isDisabled());
-        await page.getByRole("checkbox", { name: "Table 1", exact: true }).click();
-        await duplicate.click();
-        const keys = page.getByRole("textbox", { name: "Key", exact: true });
-        await keys.nth(2).waitFor();
-        const filter = page.getByPlaceholder(/Filter entries/i);
-        await filter.fill("stars");
-        await keys.nth(1).waitFor({ state: "detached" });
-        assert.equal(await keys.inputValue(), "stars");
-        assert.ok(await duplicate.isDisabled(), "Filtering must not keep a hidden selection");
-        const selectAll = page.getByRole("checkbox", { name: "Select All", exact: true });
-        await selectAll.click();
-        assert.ok(await selectAll.isChecked());
-        await selectAll.click();
-        assert.ok(await duplicate.isDisabled());
-        const value = page.getByRole("textbox", { name: "Value", exact: true });
-        await value.fill("7");
-        await value.press("Tab");
-        await filter.clear();
-        await page.getByRole("row", { name: /stars 7$/ }).waitFor();
-        await keys.nth(2).waitFor();
-        assert.equal(await page.getByRole("row", { name: /coins 42$/ }).count(), 2);
-        const download = page.waitForEvent("download");
-        await page.getByTestId("export-save").click();
-        const encrypted = await download;
-        assert.equal(encrypted.suggestedFilename(), "Progress.dat");
-        const buffer = await fs.readFile(await encrypted.path());
-        assert.ok(buffer.length > 0);
-        await page.getByRole("button", { name: "File", exact: true }).click();
-        const chooser = page.waitForEvent("filechooser");
-        await page.getByRole("menuitem", { name: /^Open Save File/ }).click();
-        await (await chooser).setFiles({ name: "Progress.dat", mimeType: "application/octet-stream", buffer });
-        await page.getByRole("tab", { name: "Progress.dat", selected: true }).waitFor();
-        await page.getByRole("row", { name: /stars 7$/ }).waitFor();
-        await page.setViewportSize({ width: 390, height: 844 });
-        await keys.first().waitFor();
-        await page.waitForFunction(() => {
-          const plus = document.querySelector('[data-testid="new-tab"]').getBoundingClientRect();
-          const tabs = document.querySelectorAll('[data-testid^="document-tab-"]');
-          return tabs.length === 2 && [...tabs].every(tab => {
-            const bounds = tab.getBoundingClientRect();
-            return bounds.left >= 0 && bounds.right <= plus.left;
-          });
-        });
-        await page.screenshot({ path: path.join(output, "shell-mobile-save-table.png") });
-        await page.getByRole("tab", { name: "Split", exact: true }).click();
-        await page.getByLabel("Text editor input", { exact: true }).waitFor({ state: "attached" });
-        await expectSyntaxColors(page, ["Int", "key", '"coins"']);
-        await keys.first().click();
-        await page.screenshot({ path: path.join(output, "shell-mobile-save-split.png") });
-        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        await page.emulateMedia({ colorScheme: "light" });
-        await page.getByRole("tab", { name: "Raw XML", exact: true }).click();
-        await expectSyntaxColors(page, ["Int", "key", '"stars"']);
-      }
-    } finally {
-      await page.close();
-    }
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "en-US", colorScheme: "dark" });
+  try {
+    await page.goto(shell);
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    const importChooser = page.waitForEvent("filechooser");
+    await page.getByRole("menuitem", { name: /^Import XML Save/ }).click();
+    await (await importChooser).setFiles(file);
+    await page.getByRole("tab", { name: "Table", exact: true }).click();
+    await page.waitForFunction(() => [...document.querySelectorAll("input")].some(i => i.value === "coins"));
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: path.join(output, "shell-save-table.png") });
+    const duplicate = page.getByRole("button", { name: "Duplicate", exact: true });
+    assert.ok(await duplicate.isDisabled());
+    await page.getByRole("checkbox", { name: "Table 1", exact: true }).click();
+    await duplicate.click();
+    const keys = page.getByRole("textbox", { name: "Key", exact: true });
+    await keys.nth(2).waitFor();
+    const filter = page.getByPlaceholder(/Filter entries/i);
+    await filter.fill("stars");
+    await keys.nth(1).waitFor({ state: "detached" });
+    assert.equal(await keys.inputValue(), "stars");
+    assert.ok(await duplicate.isDisabled(), "Filtering must not keep a hidden selection");
+    const selectAll = page.getByRole("checkbox", { name: "Select All", exact: true });
+    await selectAll.click();
+    assert.ok(await selectAll.isChecked());
+    await selectAll.click();
+    assert.ok(await duplicate.isDisabled());
+    const value = page.getByRole("textbox", { name: "Value", exact: true });
+    await value.fill("7");
+    await value.press("Tab");
+    await filter.clear();
+    await page.getByRole("row", { name: /stars 7$/ }).waitFor();
+    await keys.nth(2).waitFor();
+    assert.equal(await page.getByRole("row", { name: /coins 42$/ }).count(), 2);
+    const download = page.waitForEvent("download");
+    await page.getByTestId("export-save").click();
+    const encrypted = await download;
+    assert.equal(encrypted.suggestedFilename(), "Progress.dat");
+    const buffer = await fs.readFile(await encrypted.path());
+    assert.ok(buffer.length > 0);
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("menuitem", { name: /^Open Save File/ }).click();
+    await (await chooser).setFiles({ name: "Progress.dat", mimeType: "application/octet-stream", buffer });
+    await page.getByRole("tab", { name: "Progress.dat", selected: true }).waitFor();
+    await page.getByRole("row", { name: /stars 7$/ }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await keys.first().waitFor();
+    await page.waitForFunction(() => {
+      const plus = document.querySelector('[data-testid="new-tab"]').getBoundingClientRect();
+      const tabs = document.querySelectorAll('[data-testid^="document-tab-"]');
+      return tabs.length === 2 && [...tabs].every(tab => {
+        const bounds = tab.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= plus.left;
+      });
+    });
+    await page.screenshot({ path: path.join(output, "shell-mobile-save-table.png") });
+    await page.getByRole("tab", { name: "Split", exact: true }).click();
+    await page.getByLabel("Text editor input", { exact: true }).waitFor({ state: "attached" });
+    await expectSyntaxColors(page, ["Int", "key", '"coins"']);
+    await keys.first().click();
+    await page.screenshot({ path: path.join(output, "shell-mobile-save-split.png") });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.getByRole("tab", { name: "Raw XML", exact: true }).click();
+    await expectSyntaxColors(page, ["Int", "key", '"stars"']);
+  } finally {
+    await page.close();
   }
 }
 
@@ -849,23 +792,19 @@ async function themePreference(browser) {
 }
 
 async function snapshots(browser) {
-    for (const [name, viewport] of [["desktop", {width:1686,height:936}], ["mobile", {width:390,height:844}]]) {
-      for (const colorScheme of ["dark", "light"]) {
-        for (const settings of [false, true]) {
-          const scene = name + (colorScheme === "light" ? "-light" : "") + (settings ? "-settings" : "");
-          const actual = await snapshot(browser, shell, "shell-" + scene, viewport, settings, colorScheme);
-          if (reference) {
-            const baseline = await snapshot(browser, reference, "reference-" + scene, viewport, settings, colorScheme);
-            console.log(scene + ": " + pixelDifference(actual, baseline) + "% of pixels differ by >16 on an RGB channel");
-          }
-        }
+  for (const [name, viewport] of [["desktop", {width:1686,height:936}], ["mobile", {width:390,height:844}]]) {
+    for (const colorScheme of ["dark", "light"]) {
+      for (const settings of [false, true]) {
+        const scene = name + (colorScheme === "light" ? "-light" : "") + (settings ? "-settings" : "");
+        await snapshot(browser, "shell-" + scene, viewport, settings, colorScheme);
       }
     }
+  }
 }
 
 (async () => {
   await fs.mkdir(output, { recursive: true });
-  const scenarios = { snapshots, smoke, resizeWorkspace, addObjectAndExport, unityBundle, switchLanguage, applicationLogs, saveTableComparison,
+  const scenarios = { snapshots, smoke, resizeWorkspace, addObjectAndExport, unityBundle, switchLanguage, applicationLogs, saveTable,
     saveKinds, viewportDrag, overrideHighlighting, largeXmlSearch, mobileControls, themePreference, startupRecovery };
   const selected = process.env.UI_CASES?.split(",") || Object.keys(scenarios);
   for (const name of selected) assert.ok(Object.hasOwn(scenarios, name), "Unknown scenario: " + name);

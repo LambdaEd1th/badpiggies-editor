@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 const fixture = (path: string) => new URL("../" + path, import.meta.url).href;
-const output = "../target/ui-comparison";
+const output = "../target/ui-tests";
 const workspace = "id:editor-workspace";
 
 async function openWorkspace() {
@@ -12,7 +12,7 @@ async function openWorkspace() {
   return app;
 }
 
-// Use the same files as the browser comparison and the real AppKit drop path.
+// Exercise the real AppKit drop path with the same fixtures as the browser tests.
 test("AppKit opens Settings and a highlighted save", async () => {
   const app = await openWorkspace();
   expect(app.shows("id:objects-pane")).toBe(false);

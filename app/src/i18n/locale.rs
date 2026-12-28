@@ -197,7 +197,9 @@ mod tests {
 
     fn used_locale_keys(keys: &BTreeSet<String>) -> BTreeSet<String> {
         let mut texts = Vec::new();
-        collect_source_texts(&source_dir(), &mut texts);
+        for module in ["shell", "editor_state"] {
+            collect_source_texts(&source_dir().join(module), &mut texts);
+        }
 
         keys.iter()
             .filter(|key| {
@@ -320,7 +322,24 @@ mod tests {
     }
 
     #[test]
-    fn dioxus_ui_uses_core_localized_labels() {
+    fn generated_ui_locale_keys_exist() {
+        let keys = locale_keys(&locale_dir().join("en.toml"));
+        for theme in crate::editor_state::ThemePreference::ALL {
+            assert!(keys.contains(&format!("theme_{}", theme.code())));
+        }
+        for preset in [
+            "circle",
+            "perfect_circle",
+            "rectangle",
+            "square",
+            "equilateral_triangle",
+        ] {
+            assert!(keys.contains(&format!("tool_terrain_preset_{preset}")));
+        }
+    }
+
+    #[test]
+    fn editor_uses_core_localized_labels() {
         let english_path = locale_dir().join("en.toml");
         let keys = locale_keys(&english_path);
         let used_keys = used_locale_keys(&keys);
@@ -339,7 +358,7 @@ mod tests {
         ] {
             assert!(
                 used_keys.contains(required),
-                "Dioxus UI does not reference required locale key: {required}"
+                "Editor does not reference required locale key: {required}"
             );
         }
     }

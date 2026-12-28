@@ -23,8 +23,7 @@ pub(super) fn form(state: Model, p: Palette, t: &'static I18n) -> View {
             move |v| state.update(|s| s.set_add_object_name(v.into())),
         ))
         .child(
-            nsh_base::select()
-                .accessibility_label(t.get("add_search"))
+            fields::dropdown(t.get("add_search"))
                 .searchable(true)
                 .search_placeholder(t.get("add_search_hint"))
                 .search_accessibility_label(t.get("add_search"))
@@ -39,7 +38,6 @@ pub(super) fn form(state: Model, p: Palette, t: &'static I18n) -> View {
                 .empty(label(t.get("add_search_no_matches"), p.muted, 14.).p(px(14.)))
                 .items(choices)
                 .disabled(empty)
-                .cover(false)
                 .value(move || {
                     nsh_base::SelectValue::from(index().map(|i| SharedString::from(i.to_string())))
                 })
@@ -49,8 +47,12 @@ pub(super) fn form(state: Model, p: Palette, t: &'static I18n) -> View {
                         .max_h(px(320.))
                         .p(px(8.))
                 })
-                .item_style(|s| s.p(px(10.)).rounded(px(12.)))
-                .render_item(move |e: &nsh_base::SelectEntry| label(e.title.clone(), p.ink, 14.))
+                .item_style(move |s| {
+                    s.p(px(10.))
+                        .rounded(px(12.))
+                        .text_color(rgb(p.ink))
+                        .text_size(px(14.))
+                })
                 .trigger(
                     view()
                         .rounded(px(14.))

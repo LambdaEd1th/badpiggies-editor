@@ -92,8 +92,7 @@ pub(super) fn settings(state: Model, p: Palette, t: &'static I18n) -> View {
         themes = themes.child(if compact { segment.flex_col() } else { segment });
     }
     let language = state.with_untracked(|s| s.language);
-    let language_select = nsh_base::select()
-        .accessibility_label(t.get("settings_language"))
+    let language_select = fields::dropdown(t.get("settings_language"))
         .items(
             Language::all()
                 .iter()
@@ -103,15 +102,18 @@ pub(super) fn settings(state: Model, p: Palette, t: &'static I18n) -> View {
                 .collect::<Vec<_>>(),
         )
         .value(language.locale().as_str().to_owned())
-        .cover(false)
         .popup_style(move |s| {
             s.bg(rgb(p.surface))
                 .p(px(6.))
                 .rounded(px(12.))
                 .max_h(px(250.))
         })
-        .item_style(|s| s.p(px(12.)).rounded(px(10.)))
-        .render_item(move |e: &nsh_base::SelectEntry| label(e.title.clone(), p.ink, 15.))
+        .item_style(move |s| {
+            s.p(px(12.))
+                .rounded(px(10.))
+                .text_color(rgb(p.ink))
+                .text_size(px(15.))
+        })
         .trigger(
             view()
                 .rounded(px(16.))

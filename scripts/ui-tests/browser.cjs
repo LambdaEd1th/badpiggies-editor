@@ -99,6 +99,7 @@ async function switchLanguage(browser) {
     await chinese.waitFor();
     assert.deepEqual((await page.getByRole("option").allInnerTexts()).sort(),
       ["English", "Español", "Français", "Русский", "中文"].sort());
+    await expectCenteredHighlight(chinese, 40);
     await chinese.click();
     await page.getByRole("button", { name: "关闭", exact: true }).click();
     await page.getByRole("button", { name: "文件", exact: true }).waitFor();
@@ -135,9 +136,7 @@ async function applicationLogs(browser) {
   }
 }
 
-async function openCommands(page) {
-  await page.getByTestId("open-commands").click();
-  const row = page.getByTestId("command-palette").getByRole("option").first();
+async function expectCenteredHighlight(row, minHeight, minParts = 1) {
   await row.hover();
   const { height, offsets } = await row.evaluate(option => {
     const { top, height } = option.getBoundingClientRect();
@@ -147,9 +146,16 @@ async function openCommands(page) {
     });
     return { height, offsets };
   });
-  assert.ok(height >= 44, "Commands must keep a full-size click target");
-  assert.ok(offsets.length >= 2 && offsets.every(dy => Math.abs(dy) <= 1),
-    "Command contents must be centered in their highlight, offsets: " + offsets);
+  assert.ok(height >= minHeight, row + " must keep a full-size click target");
+  assert.ok(offsets.length >= minParts && offsets.every(dy => Math.abs(dy) <= 1),
+    row + " contents must be centered in their highlight, offsets: " + offsets);
+  await row.page().waitForFunction(el => getComputedStyle(el).backgroundColor !== "rgba(0, 0, 0, 0)",
+    await row.elementHandle(), { timeout: 3000 });
+}
+
+async function openCommands(page) {
+  await page.getByTestId("open-commands").click();
+  await expectCenteredHighlight(page.getByTestId("command-palette").getByRole("option").first(), 44, 2);
 }
 
 async function smoke(browser) {
@@ -237,7 +243,9 @@ async function smoke(browser) {
       await hex.press("Escape");
       await terrain.click({ button: "right" });
       const rowMenu = page.getByRole("menu");
-      await rowMenu.getByRole("menuitem", { name: /^(Copy|复制)$/ }).click();
+      const copy = rowMenu.getByRole("menuitem", { name: /^(Copy|复制)$/ });
+      await expectCenteredHighlight(copy, 40, 2);
+      await copy.click();
       await rowMenu.waitFor({ state: "hidden" });
     }
     await pick(/Import XML Save|导入 XML 存档/, {
@@ -340,12 +348,18 @@ async function addObjectAndExport(browser) {
     await dialog.waitFor({ state: "detached" });
     await object("Hill 甲").waitFor();
     await page.getByTestId("add-object").click();
+    await dialog.getByRole("combobox", { name: "Data Type:" }).click();
+    const terrain = dialog.getByRole("option", { name: "Terrain", exact: true });
+    await expectCenteredHighlight(terrain, 42);
+    await terrain.click();
     await button("Add Terrain").click();
     await dialog.waitFor({ state: "detached" });
     await object("e2dTerrainBase").waitFor();
     await button("File").click();
+    const exportYaml = page.getByRole("menuitem", { name: "Export as YAML" });
+    await expectCenteredHighlight(exportYaml, 40, 2);
     const download = page.waitForEvent("download");
-    await page.getByRole("menuitem", { name: "Export as YAML" }).click();
+    await exportYaml.click();
     const file = await download;
     assert.equal(file.suggestedFilename(), "Untitled 1.yaml");
     const data = await fs.readFile(await file.path());
@@ -483,14 +497,45 @@ async function saveKinds(browser) {
   }
 }
 
+async function openLevelFixture(page) {
+  await page.goto(shell);
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByTestId("open-file").click();
+  await (await chooser).setFiles(path.resolve(__dirname, "../../crates/core/tests/fixtures/v2.3.6/levels/Level_05_data.bytes"));
+}
+
+async function dropdownHighlights(browser) {
+  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1280, height: 820 }, colorScheme: "dark" });
+  const by = (role, name) => page.getByRole(role, { name, exact: true });
+  try {
+    await openLevelFixture(page);
+    await by("treeitem", "GoalArea_01").click();
+    const animation = by("combobox", "Goal Animation");
+    await animation.click();
+    const vanishing = by("option", "Vanishing");
+    await expectCenteredHighlight(vanishing, 42);
+    await vanishing.click();
+    await animation.getByText("Vanishing", { exact: true }).waitFor();
+    await animation.click();
+    await page.getByRole("option", { name: "Vanishing", selected: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("add-object").click();
+    await by("combobox", "Search:").click();
+    await page.getByTestId("prefab-search").locator("input").fill("TNT_Box");
+    const match = page.getByRole("option", { name: /TNT_Box/ }).first();
+    await expectCenteredHighlight(match, 36);
+    await match.click();
+    await by("combobox", "Search:").getByText(/TNT_Box/).waitFor();
+  } finally {
+    await page.close();
+  }
+}
+
 async function viewportDrag(browser) {
   const page = await browser.newPage({ locale: "en-US", viewport: { width: 1440, height: 900 } });
   const by = (role, name) => page.getByRole(role, { name, exact: true });
   try {
-    await page.goto(shell);
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByTestId("open-file").click();
-    await (await chooser).setFiles(path.resolve(__dirname, "../../crates/core/tests/fixtures/v2.3.6/levels/Level_05_data.bytes"));
+    await openLevelFixture(page);
     await by("treeitem", "CameraSystem").click();
     const canvas = page.locator("#editor-canvas.renderer-ready");
     await canvas.waitFor();
@@ -570,7 +615,7 @@ async function viewportDrag(browser) {
     }
     assert.equal(await page.getByRole("menu").count(), 0);
     await page.mouse.click(x, y, { button: "right" });
-    await page.getByRole("menu").waitFor();
+    await expectCenteredHighlight(by("menuitem", "Fit to View"), 40, 2);
   } finally {
     await page.close();
   }
@@ -836,7 +881,7 @@ async function snapshots(browser) {
 (async () => {
   await fs.mkdir(output, { recursive: true });
   const scenarios = { snapshots, smoke, resizeWorkspace, addObjectAndExport, unityBundle, switchLanguage, applicationLogs, saveTable,
-    saveKinds, viewportDrag, overrideHighlighting, largeXmlSearch, mobileControls, themePreference, startupRecovery };
+    saveKinds, dropdownHighlights, viewportDrag, overrideHighlighting, largeXmlSearch, mobileControls, themePreference, startupRecovery };
   const selected = process.env.UI_CASES?.split(",") || Object.keys(scenarios);
   for (const name of selected) assert.ok(Object.hasOwn(scenarios, name), "Unknown scenario: " + name);
   const browser = await chromium.launch({ channel: "chrome", args: ["--enable-unsafe-webgpu"] });

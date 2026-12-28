@@ -112,6 +112,13 @@ pub(super) fn vector(
         .child(axes)
 }
 
+pub(super) fn dropdown(title: String) -> nsh_base::SelectElement {
+    nsh_base::select()
+        .accessibility_label(title)
+        .cover(false)
+        .item_class("focus:bg-accent")
+}
+
 pub(super) fn select(
     p: Palette,
     t: &'static I18n,
@@ -120,9 +127,7 @@ pub(super) fn select(
     get: impl Fn() -> &'static str + Copy + 'static,
     set: impl Fn(&str) + 'static,
 ) -> View {
-    let select = nsh_base::select()
-        .accessibility_label(title.clone())
-        .cover(false)
+    let select = dropdown(title.clone())
         .items(
             choices
                 .iter()
@@ -136,13 +141,14 @@ pub(super) fn select(
                 .rounded(px(16.))
                 .max_h(px(218.))
         })
-        .item_style(|s| {
+        .item_style(move |s| {
             s.min_h(px(42.))
                 .px(px(12.))
                 .rounded(px(12.))
                 .justify_center()
+                .text_color(rgb(p.ink))
+                .text_size(px(14.))
         })
-        .render_item(move |e: &nsh_base::SelectEntry| label(e.title.clone(), p.ink, 14.))
         .trigger(
             p.panel(12.)
                 .h(px(height()))
